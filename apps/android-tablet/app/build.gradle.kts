@@ -21,8 +21,9 @@ android {
     }
 
     val releaseKeystorePath = System.getenv("SMARTNOTES_KEYSTORE_PATH")
-        ?: (project.findProperty("SMARTNOTES_KEYSTORE_PATH") as String?)
-    val releaseKeystoreFile = releaseKeystorePath?.let { file(it) }?.takeIf { it.exists() }
+        ?.takeIf { it.isNotBlank() }
+        ?: (project.findProperty("SMARTNOTES_KEYSTORE_PATH") as String?)?.takeIf { it.isNotBlank() }
+    val releaseKeystoreFile = releaseKeystorePath?.let { file(it) }?.takeIf { it.isFile }
 
     signingConfigs {
         if (releaseKeystoreFile != null) {
