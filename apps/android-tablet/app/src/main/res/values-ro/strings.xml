@@ -1,0 +1,67 @@
+<resources>
+    <string name="app_name">Smart Notes</string>
+    <string name="mode_notebook">Caiet</string>
+    <string name="mode_sketch">Schiță (Infinit)</string>
+    <string name="mode_drawing">Desen (Infinit)</string>
+    <string name="focus_mode">Mod Focus</string>
+    <string name="layers_title">Layere</string>
+    <string name="add_layer">Adaugă Layer</string>
+    <string name="merge_down">Unește Jos</string>
+    <string name="alpha_lock">Alpha Lock</string>
+    <string name="clipping_mask">Clipping Mask</string>
+    <string name="reference_layer">Referință</string>
+    <string name="scenes_title">Scene</string>
+    <string name="add_scene">Salvează Scenă</string>
+    <string name="present_scenes">Prezentare</string>
+    <string name="ruler_toggle">Riglă</string>
+    <string name="grid_title">Grilă</string>
+    <string name="margin_expansion">Extindere Margine</string>
+    <string name="color_picker_title">Selector Culoare (HSB / HEX)</string>
+    <string name="focus_pen_diagnostics">Diagnostic Xiaomi Focus Pen Pro</string>
+    <string name="pressure_levels_label">Presiune (16.384 niveluri)</string>
+    <string name="tilt_label">Înclinare (Tilt)</string>
+    <string name="barrel_roll_label">Rotație (Barrel Roll)</string>
+    <string name="last_gesture_label">Ultimul Gest / KeyCode</string>
+    <string name="game_turbo_warning">Presiune constantă detectată pe stylus. Dezactivează HyperOS Game Turbo pentru Smart Notes pentru a activa toate cele 16.384 niveluri de presiune.</string>
+    <string name="radial_pen">Stilou</string>
+    <string name="radial_calligraphy">Caligrafie</string>
+    <string name="radial_pencil">Creion</string>
+    <string name="radial_eraser">Gumă</string>
+    <string name="radial_colors">Culori</string>
+    <string name="radial_undo">Anulează</string>
+
+    <!-- Library & Navigation -->
+    <string name="nav_all">Toate</string>
+    <string name="nav_recent">Recente</string>
+    <string name="nav_favorites">Favorite</string>
+    <string name="nav_notebooks">Caiete</string>
+    <string name="nav_sketches">Schițe</string>
+    <string name="nav_drawings">Desene</string>
+    <string name="nav_imported">Importate</string>
+    <string name="nav_folders">Foldere</string>
+    <string name="nav_trash">Coș gunoi</string>
+    <string name="nav_settings">Setări</string>
+    <string name="search_placeholder">Caută titlu, etichete sau text OCR...</string>
+    <string name="new_document">Nou</string>
+    <string name="new_folder">Folder nou</string>
+    <string name="import_document">Importă Document (PDF / DOCX / Imagine)</string>
+    <string name="empty_library_hint">Niciun document aici. Apasă + Nou pentru a crea un Caiet, o Schiță sau un Desen.</string>
+    <string name="action_rename">Redenumește</string>
+    <string name="action_duplicate">Duplică</string>
+    <string name="action_move_folder">Mută în folder</string>
+    <string name="action_tags">Etichete</string>
+    <string name="action_favorite">Favorit</string>
+    <string name="action_trash">Mută în Coș</string>
+    <string name="action_restore">Restaurează</string>
+    <string name="action_delete_forever">Șterge definitiv</string>
+    <string name="empty_trash">Golește Coșul</string>
+    <string name="back_to_library">Bibliotecă</string>
+    <string name="add_page">+ Pagină nouă</string>
+    <string name="pages_sidebar">Pagini</string>
+    <string name="hand_pan_tool">Mutare</string>
+    <string name="finger_mode_title">Mod Atingere Deget (Palm Rejection)</string>
+    <string name="finger_mode_pan">1 Deget = Pan / Stylus = Desen</string>
+    <string name="finger_mode_strict">Palm Rejection Maxim (Doar 2 Degete)</string>
+    <string name="finger_mode_draw">Permite Desen cu Degetul</string>
+    <string name="canvas_rotation_lock">Permite Rotire Canvas cu 2 Degete</string>
+</resources>

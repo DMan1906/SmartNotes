@@ -1,0 +1,115 @@
+name: Build & Release Android APK (GitHub Auto-Update)
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional version tag (e.g. v0.4.0) to publish as a GitHub Release"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK 35 & Build Tools
+        run: |
+          yes | sdkmanager --licenses
+          sdkmanager "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Setup Gradle 8.11.1
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.11.1
+
+      - name: Resolve Version Name & Code
+        id: version
+        shell: bash
+        run: |
+          TAG="${{ github.ref_type == 'tag' && github.ref_name || inputs.release_tag }}"
+          if [[ -n "$TAG" ]]; then
+            CLEAN="${TAG#v}"
+            IFS='.' read -r MAJ MIN PAT <<< "${CLEAN%%-*}"
+            MAJ="${MAJ:-0}"; MIN="${MIN:-0}"; PAT="${PAT:-0}"
+            VCODE=$(( MAJ * 10000 + MIN * 100 + PAT ))
+            if (( VCODE < 1 )); then VCODE=1; fi
+            echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+            echo "version_name=$CLEAN" >> "$GITHUB_OUTPUT"
+            echo "version_code=$VCODE" >> "$GITHUB_OUTPUT"
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=" >> "$GITHUB_OUTPUT"
+            echo "version_name=0.4.0-ci.${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+            echo "version_code=$(( 400 + GITHUB_RUN_NUMBER ))" >> "$GITHUB_OUTPUT"
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Decode Release Keystore (if configured in Secrets)
+        id: signing
+        if: ${{ secrets.KEYSTORE_BASE64 != '' }}
+        shell: bash
+        run: |
+          echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 --decode > "${{ runner.temp }}/release.keystore"
+          echo "keystore_path=${{ runner.temp }}/release.keystore" >> "$GITHUB_OUTPUT"
+
+      - name: Run Unit Tests
+        working-directory: apps/android-tablet
+        run: gradle :core-engine:test :app:testGithubDebugUnitTest
+
+      - name: Build Signed GitHub Flavor APK
+        working-directory: apps/android-tablet
+        env:
+          SMARTNOTES_KEYSTORE_PATH: ${{ steps.signing.outputs.keystore_path }}
+          SMARTNOTES_KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          SMARTNOTES_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          SMARTNOTES_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          gradle :app:assembleGithubRelease \
+            -PversionName="${{ steps.version.outputs.version_name }}" \
+            -PversionCode="${{ steps.version.outputs.version_code }}"
+
+      - name: Prepare Versioned APK Artifact
+        shell: bash
+        run: |
+          mkdir -p release-artifacts
+          SRC_APK=$(ls apps/android-tablet/app/build/outputs/apk/github/release/*.apk | head -n 1)
+          OUT_APK="release-artifacts/SmartNotes-v${{ steps.version.outputs.version_name }}-github.apk"
+          cp "$SRC_APK" "$OUT_APK"
+          ls -lh "$OUT_APK"
+
+      - name: Upload APK Build Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SmartNotes-v${{ steps.version.outputs.version_name }}-github-apk
+          path: release-artifacts/*.apk
+
+      - name: Publish GitHub Release
+        if: steps.version.outputs.should_release == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.version.outputs.tag }}
+          name: Smart Notes ${{ steps.version.outputs.tag }}
+          generate_release_notes: true
+          make_latest: true
+          files: |
+            release-artifacts/*.apk

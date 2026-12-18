@@ -1,0 +1,2244 @@
+package com.smartnotes.tablet.ui
+
+import android.app.Application
+import android.net.Uri
+import android.provider.OpenableColumns
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.smartnotes.engine.ai.AiDeepLinkNavigator
+import com.smartnotes.engine.ai.PinnedAiNoteCard
+import com.smartnotes.engine.ai.SpatialSourceRef
+import com.smartnotes.engine.brush.BrushEngine
+import com.smartnotes.engine.brush.BrushPreset
+import com.smartnotes.engine.grid.DynamicGridType
+import com.smartnotes.engine.grid.GridConfig
+import com.smartnotes.engine.layer.LayerStackManager
+import com.smartnotes.engine.math.EqualsSignDetector
+import com.smartnotes.engine.math.OfflineMathEvaluator
+import com.smartnotes.engine.model.BlendModeType
+import com.smartnotes.engine.model.BoundingBox
+import com.smartnotes.engine.model.BrushTool
+import com.smartnotes.engine.model.CameraViewport
+import com.smartnotes.engine.model.CanvasLayer
+import com.smartnotes.engine.model.CanvasScene
+import com.smartnotes.engine.model.DocumentMode
+import com.smartnotes.engine.model.LayerKind
+import com.smartnotes.engine.model.PageOrientation
+import com.smartnotes.engine.model.PageTemplate
+import com.smartnotes.engine.model.PressureCurve
+import com.smartnotes.engine.model.ShapeType
+import com.smartnotes.engine.model.SketchSubMode
+import com.smartnotes.engine.model.StrokePoint
+import com.smartnotes.engine.model.VectorStroke
+import com.smartnotes.engine.notebook.NotebookPage
+import com.smartnotes.engine.notebook.NotebookPageLayout
+import com.smartnotes.engine.notebook.NotebookPageManager
+import com.smartnotes.engine.notebook.PageSizePreset
+import com.smartnotes.engine.profile.WorkspaceCapability
+import com.smartnotes.engine.profile.WorkspaceToolProfile
+import com.smartnotes.engine.smart.ShapeSnapRecognizer
+import com.smartnotes.engine.smart.SmartTapeBlock
+import com.smartnotes.engine.spatial.SceneNavigator
+import com.smartnotes.engine.spatial.SpatialEntry
+import com.smartnotes.engine.spatial.SpatialRTree
+import com.smartnotes.engine.stylus.FocusPenInputController
+import com.smartnotes.engine.stylus.FocusPenSettings
+import com.smartnotes.engine.stylus.HyperOsDiagnosticSnapshot
+import com.smartnotes.engine.stylus.PenAction
+import com.smartnotes.engine.stylus.RadialMenuState
+import com.smartnotes.engine.stylus.SlideGestureTarget
+import com.smartnotes.engine.tools.RulerState
+import com.smartnotes.tablet.audio.AudioRecorderPlayer
+import com.smartnotes.tablet.data.local.BrushPresetEntity
+import com.smartnotes.tablet.data.local.CanvasAiNoteEntity
+import com.smartnotes.tablet.data.local.CanvasTextLabelEntity
+import com.smartnotes.tablet.data.local.DocumentEntity
+import com.smartnotes.tablet.data.local.FolderEntity
+import com.smartnotes.tablet.data.local.LayerEntity
+import com.smartnotes.tablet.data.local.PageEntity
+import com.smartnotes.tablet.data.local.SceneEntity
+import com.smartnotes.tablet.data.local.SmartNotesDatabase
+import com.smartnotes.tablet.data.local.SmartTapeEntity
+import com.smartnotes.tablet.data.local.StrokeEntity
+import com.smartnotes.tablet.data.local.ThumbnailGenerator
+import com.smartnotes.tablet.ink.CanvasPerfMetrics
+import com.smartnotes.tablet.ink.FocusPenGestureManager
+import com.smartnotes.tablet.ink.FocusPenHardwareCommand
+import com.smartnotes.tablet.ink.FocusPenMappedAction
+import com.smartnotes.tablet.math.InkModelDownloadState
+import com.smartnotes.tablet.math.OnDeviceMathRecognizer
+import com.smartnotes.tablet.ui.components.FloatingMathSuggestion
+import com.smartnotes.tablet.ui.library.LibrarySection
+import com.smartnotes.tablet.ui.library.LibrarySortOrder
+import com.smartnotes.tablet.ui.library.NewDocumentSpec
+import com.smartnotes.tablet.BuildConfig
+import com.smartnotes.tablet.updater.GitHubUpdater
+import com.smartnotes.tablet.updater.InstallLaunchResult
+import com.smartnotes.tablet.updater.UpdateCheckResult
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import java.io.File
+import java.io.FileOutputStream
+import java.util.UUID
+
+enum class AppScreen {
+    LIBRARY,
+    EDITOR,
+}
+
+data class AppUpdateUiState(
+    val enabled: Boolean = BuildConfig.ENABLE_GITHUB_UPDATER,
+    val isChecking: Boolean = false,
+    val isDownloading: Boolean = false,
+    val downloadProgress: Float = 0f,
+    val availableUpdate: UpdateCheckResult? = null,
+    val showUpdateDialog: Boolean = false,
+    val downloadedApkPath: String? = null,
+    val statusMessage: String = "Versiune curentă: v${BuildConfig.VERSION_NAME}",
+)
+
+data class WorkspaceUiState(
+    // Navigation & Library State
+    val currentScreen: AppScreen = AppScreen.LIBRARY,
+    val activeDocuments: List<DocumentEntity> = emptyList(),
+    val trashedDocuments: List<DocumentEntity> = emptyList(),
+    val folders: List<FolderEntity> = emptyList(),
+    val selectedSection: LibrarySection = LibrarySection.ALL,
+    val selectedFolderId: String? = null,
+    val searchQuery: String = "",
+    val sortOrder: LibrarySortOrder = LibrarySortOrder.UPDATED_DESC,
+    val isGridView: Boolean = true,
+    val openTabs: List<DocumentEntity> = emptyList(),
+
+    // Active Editor Document State
+    val documentId: String? = null,
+    val documentTitle: String = "",
+    val coverColorHex: String = "#8B5CF6FF",
+    val mode: DocumentMode = DocumentMode.SKETCH,
+    val sketchSubMode: SketchSubMode = SketchSubMode.ARTSY,
+    val toolProfile: WorkspaceToolProfile = WorkspaceToolProfile.forMode(DocumentMode.SKETCH, SketchSubMode.ARTSY),
+    val isDarkMode: Boolean = true,
+    val isFocusMode: Boolean = false,
+    val shapeSnapEnabled: Boolean = true,
+    val scribbleToEraseEnabled: Boolean = false, // Fix 4: OFF by default, NOTEBOOK writing pens only
+    val showPerfHud: Boolean = false,            // Fix 1: Performance HUD toggle in Settings
+    val perfMetrics: CanvasPerfMetrics = CanvasPerfMetrics(),
+    val hudToastText: String? = null,            // Fix 5: Transient 1s Focus Pen Pro gesture HUD pill
+    val penSettings: FocusPenSettings = FocusPenSettings(),
+    val activeBrush: BrushPreset = BrushEngine.defaultPreset(BrushTool.TECHNICAL_PEN),
+    val activeColorHex: String = "#F8FAFCFF",
+    val recentColors: List<String> = listOf("#F8FAFCFF", "#8B5CF6FF", "#38BDF8FF", "#34D399FF", "#FBBF24FF", "#F43F5EFF"),
+    val layers: List<CanvasLayer> = emptyList(),
+    val activeLayerId: String = "lyr_main",
+    val pages: List<NotebookPage> = emptyList(),
+    val activePageIndex: Int = 0,
+    val scenes: List<CanvasScene> = emptyList(),
+    val viewport: CameraViewport = CameraViewport(),
+    val contentBounds: BoundingBox? = null,
+    val ruler: RulerState = RulerState(),
+    val grid: GridConfig = GridConfig(type = DynamicGridType.DOTS),
+    val radialMenu: RadialMenuState = RadialMenuState(),
+    val diagnostics: HyperOsDiagnosticSnapshot = HyperOsDiagnosticSnapshot(),
+    val showLayersDrawer: Boolean = false,
+    val showPagesSidebar: Boolean = false,
+    val showColorPicker: Boolean = false,
+    val showBrushPopover: Boolean = false,
+    val showGridPopover: Boolean = false,
+    val showMathDialog: Boolean = false,
+    val showAiDialog: Boolean = false,
+    val showSettingsDialog: Boolean = false,
+    val showDiagnosticsDialog: Boolean = false,
+    val showCreateInEditorDialog: Boolean = false,
+    val eyedropperActive: Boolean = false,
+    val highlighterAutoStraight: Boolean = false,
+    val toolbarDockedBottom: Boolean = false,
+    val favoriteBrushPresets: List<BrushPresetEntity> = emptyList(),
+    val selectedStrokeIds: Set<String> = emptySet(),
+    val selectedMathLabelId: String? = null,
+    val selectedMathLabelIds: Set<String> = emptySet(),
+    val editingMathLabelId: String? = null,
+    val selectedAiCardId: String? = null,
+    val selectedAiCardIds: Set<String> = emptySet(),
+    val editingAiCardId: String? = null,
+    val smartTapes: List<SmartTapeBlock> = emptyList(),
+    val longPressedTape: Triple<SmartTapeBlock, Float, Float>? = null,
+    val canvasTextLabels: List<CanvasTextLabelEntity> = emptyList(),
+    val floatingMathSuggestion: FloatingMathSuggestion? = null,
+    val mathDialogInitialText: String = "",
+    val mathOcrModelState: InkModelDownloadState = InkModelDownloadState.NOT_CHECKED,
+    val pinnedAiCards: List<PinnedAiNoteCard> = emptyList(),
+    val importedFilePath: String? = null,
+    val isAudioRecording: Boolean = false,
+    val syncBackendUrl: String = "http://192.168.1.100:4000",
+    val appUpdate: AppUpdateUiState = AppUpdateUiState(),
+    val renderRevision: Long = 0L,
+)
+
+class WorkspaceViewModel(application: Application) : AndroidViewModel(application) {
+    private val db = SmartNotesDatabase.getInstance(application)
+    private val json = Json { ignoreUnknownKeys = true }
+    private val audioEngine = AudioRecorderPlayer(application)
+    private val mathRecognizer = OnDeviceMathRecognizer()
+    private val gitHubUpdater = GitHubUpdater(application)
+    private var equalsDetectJob: Job? = null
+    private var hudClearJob: Job? = null
+
+    val focusPenController = FocusPenInputController()
+    val focusPenGestureManager = FocusPenGestureManager(application)
+    val strokeRTree = SpatialRTree<VectorStroke>()
+    private var layerManager = LayerStackManager()
+    private var pageManager = NotebookPageManager()
+    private var sceneNavigator = SceneNavigator()
+
+    @Volatile
+    var isTextInputFocused: Boolean = false
+        private set
+
+    fun setTextInputFocused(focused: Boolean) {
+        isTextInputFocused = focused
+    }
+
+    private sealed interface UndoableOp {
+        data class StrokeAdded(val stroke: VectorStroke) : UndoableOp
+        data class LabelDeleted(val label: CanvasTextLabelEntity) : UndoableOp
+        data class AiCardAdded(val card: PinnedAiNoteCard) : UndoableOp
+        data class AiCardDeleted(val card: PinnedAiNoteCard) : UndoableOp
+        data class AiCardUpdated(val before: PinnedAiNoteCard, val after: PinnedAiNoteCard) : UndoableOp
+    }
+
+    private val loadedStrokes = LinkedHashMap<String, VectorStroke>()
+    private val undoStack = ArrayDeque<UndoableOp>()
+    private val redoStack = ArrayDeque<UndoableOp>()
+
+    private val _uiState = MutableStateFlow(WorkspaceUiState())
+    val uiState: StateFlow<WorkspaceUiState> = _uiState.asStateFlow()
+
+    init {
+        observeLibraryData()
+        if (gitHubUpdater.isEnabled()) {
+            checkForAppUpdate(silentIfUpToDate = true)
+        }
+    }
+
+    // --- GitHub Releases Auto-Updater (DMan1906/SmartNotes) ---
+    fun checkForAppUpdate(silentIfUpToDate: Boolean = false) {
+        if (!gitHubUpdater.isEnabled() || _uiState.value.appUpdate.isChecking) return
+        _uiState.update { st ->
+            st.copy(
+                appUpdate = st.appUpdate.copy(
+                    isChecking = true,
+                    statusMessage = if (silentIfUpToDate) st.appUpdate.statusMessage else "Se verifică GitHub Releases (${BuildConfig.GITHUB_REPO})...",
+                ),
+            )
+        }
+        viewModelScope.launch {
+            gitHubUpdater.checkForUpdate()
+                .onSuccess { res ->
+                    _uiState.update { st ->
+                        val msg = when {
+                            res.updateAvailable -> "Actualizare disponibilă: v${res.latestVersion} (curent: v${res.currentVersion})"
+                            res.noReleasePublishedYet -> "Versiune curentă: v${res.currentVersion} (niciun release publicat încă)"
+                            else -> "Ești la zi (v${res.currentVersion})"
+                        }
+                        st.copy(
+                            appUpdate = st.appUpdate.copy(
+                                isChecking = false,
+                                availableUpdate = if (res.updateAvailable) res else null,
+                                showUpdateDialog = if (res.updateAvailable) true else st.appUpdate.showUpdateDialog,
+                                statusMessage = msg,
+                            ),
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _uiState.update { st ->
+                        st.copy(
+                            appUpdate = st.appUpdate.copy(
+                                isChecking = false,
+                                statusMessage = if (silentIfUpToDate) {
+                                    "Versiune curentă: v${BuildConfig.VERSION_NAME}"
+                                } else {
+                                    "Verificare eșuată: ${err.message ?: "lipsă conexiune"}"
+                                },
+                            ),
+                        )
+                    }
+                }
+        }
+    }
+
+    fun dismissUpdateDialog() {
+        _uiState.update { st -> st.copy(appUpdate = st.appUpdate.copy(showUpdateDialog = false)) }
+    }
+
+    fun downloadAndInstallAppUpdate() {
+        val st = _uiState.value.appUpdate
+        if (!st.enabled || st.isDownloading) return
+
+        // If APK was already downloaded (e.g. user just returned from Unknown Sources settings), install immediately!
+        val existingPath = st.downloadedApkPath
+        if (existingPath != null) {
+            val existingFile = File(existingPath)
+            if (existingFile.exists() && existingFile.length() >= 50_000L) {
+                launchInstallerAndUpdateStatus(existingFile)
+                return
+            }
+        }
+
+        val url = st.availableUpdate?.apkDownloadUrl ?: return
+        _uiState.update { cur ->
+            cur.copy(
+                appUpdate = cur.appUpdate.copy(
+                    isDownloading = true,
+                    downloadProgress = 0f,
+                    statusMessage = "Se descarcă APK v${st.availableUpdate.latestVersion}...",
+                ),
+            )
+        }
+        viewModelScope.launch {
+            gitHubUpdater.downloadApk(url) { progress ->
+                _uiState.update { cur ->
+                    cur.copy(
+                        appUpdate = cur.appUpdate.copy(
+                            downloadProgress = progress,
+                            statusMessage = "Se descarcă APK... ${(progress * 100).toInt()}%",
+                        ),
+                    )
+                }
+            }.onSuccess { file ->
+                _uiState.update { cur ->
+                    cur.copy(
+                        appUpdate = cur.appUpdate.copy(
+                            isDownloading = false,
+                            downloadProgress = 1f,
+                            downloadedApkPath = file.absolutePath,
+                        ),
+                    )
+                }
+                launchInstallerAndUpdateStatus(file)
+            }.onFailure { err ->
+                _uiState.update { cur ->
+                    cur.copy(
+                        appUpdate = cur.appUpdate.copy(
+                            isDownloading = false,
+                            downloadProgress = 0f,
+                            statusMessage = "Eroare descărcare: ${err.message ?: "necunoscută"}",
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    private fun launchInstallerAndUpdateStatus(apkFile: File) {
+        val result = gitHubUpdater.installApk(apkFile)
+        val msg = when (result) {
+            InstallLaunchResult.LAUNCHED_INSTALLER -> "Instalare pornită — confirmă actualizarea în sistem."
+            InstallLaunchResult.NEEDS_UNKNOWN_SOURCES_PERMISSION ->
+                "Activează „Permite din această sursă”, apoi apasă din nou „Instalează”."
+            InstallLaunchResult.FILE_MISSING -> "Fișierul APK lipsește. Apasă din nou pentru descărcare."
+            InstallLaunchResult.DISABLED -> "Actualizările GitHub sunt dezactivate în acest build."
+        }
+        _uiState.update { cur ->
+            cur.copy(
+                appUpdate = cur.appUpdate.copy(
+                    downloadedApkPath = if (result == InstallLaunchResult.FILE_MISSING) null else apkFile.absolutePath,
+                    statusMessage = msg,
+                ),
+            )
+        }
+    }
+
+    private fun observeLibraryData() {
+        viewModelScope.launch {
+            db.dao().observeActiveDocuments().collect { docs ->
+                _uiState.update { st ->
+                    // Keep open tabs synchronized with latest titles/metadata
+                    val docMap = docs.associateBy { it.id }
+                    val updatedTabs = st.openTabs.mapNotNull { docMap[it.id] }
+                    st.copy(activeDocuments = docs, openTabs = updatedTabs)
+                }
+            }
+        }
+        viewModelScope.launch {
+            db.dao().observeTrashedDocuments().collect { trashed ->
+                _uiState.update { it.copy(trashedDocuments = trashed) }
+            }
+        }
+        viewModelScope.launch {
+            db.dao().observeFolders().collect { folders ->
+                _uiState.update { it.copy(folders = folders) }
+            }
+        }
+        viewModelScope.launch {
+            db.dao().observeBrushPresets().collect { presets ->
+                _uiState.update { it.copy(favoriteBrushPresets = presets) }
+            }
+        }
+        viewModelScope.launch {
+            mathRecognizer.modelState.collect { st ->
+                _uiState.update { it.copy(mathOcrModelState = st) }
+            }
+        }
+    }
+
+    // --- Library Navigation & Organization ---
+    fun selectLibrarySection(section: LibrarySection, folderId: String?) {
+        _uiState.update { it.copy(selectedSection = section, selectedFolderId = folderId) }
+    }
+
+    fun setSearchQuery(q: String) {
+        _uiState.update { it.copy(searchQuery = q) }
+    }
+
+    fun setSortOrder(order: LibrarySortOrder) {
+        _uiState.update { it.copy(sortOrder = order) }
+    }
+
+    fun toggleGridView() {
+        _uiState.update { it.copy(isGridView = !it.isGridView) }
+    }
+
+    fun backToLibrary() {
+        saveActiveDocumentThumbnailAsync()
+        clearActiveCanvasState()
+        _uiState.update {
+            it.copy(
+                currentScreen = AppScreen.LIBRARY,
+                showLayersDrawer = false,
+                showPagesSidebar = false,
+                showColorPicker = false,
+                showBrushPopover = false,
+                showGridPopover = false,
+            )
+        }
+    }
+
+    /**
+     * Bug 2: Strictly clears all active document/canvas in-memory state on doc switch or exit
+     * so Smart Tapes, selections, math suggestions, or strokes NEVER leak across workspaces!
+     */
+    private fun clearActiveCanvasState() {
+        equalsDetectJob?.cancel()
+        strokeRTree.clear()
+        loadedStrokes.clear()
+        undoStack.clear()
+        redoStack.clear()
+        _uiState.update {
+            it.copy(
+                smartTapes = emptyList(),
+                longPressedTape = null,
+                canvasTextLabels = emptyList(),
+                pinnedAiCards = emptyList(),
+                selectedStrokeIds = emptySet(),
+                selectedMathLabelId = null,
+                selectedMathLabelIds = emptySet(),
+                editingMathLabelId = null,
+                selectedAiCardId = null,
+                selectedAiCardIds = emptySet(),
+                editingAiCardId = null,
+                floatingMathSuggestion = null,
+            )
+        }
+    }
+
+    fun createFolder(name: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            db.dao().upsertFolder(
+                FolderEntity(
+                    id = "fld_${UUID.randomUUID().toString().take(8)}",
+                    name = name,
+                    createdAt = System.currentTimeMillis(),
+                ),
+            )
+        }
+    }
+
+    fun createAndOpenDocument(spec: NewDocumentSpec) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val now = System.currentTimeMillis()
+            val docId = "doc_${UUID.randomUUID().toString().replace("-", "").take(12)}"
+            val baseW = if (spec.orientation == PageOrientation.LANDSCAPE) {
+                spec.pageSizePreset.heightPt
+            } else {
+                spec.pageSizePreset.widthPt
+            }
+            val baseH = if (spec.orientation == PageOrientation.LANDSCAPE) {
+                spec.pageSizePreset.widthPt
+            } else {
+                spec.pageSizePreset.heightPt
+            }
+
+            val thumbPath = ThumbnailGenerator.generateAndSave(
+                context = getApplication(),
+                documentId = docId,
+                mode = spec.mode,
+                coverColorHex = spec.coverColorHex,
+                strokes = emptyList(),
+            )
+
+            val docEntity = DocumentEntity(
+                id = docId,
+                title = spec.title,
+                mode = spec.mode.name.lowercase(),
+                defaultTemplate = spec.template.name.lowercase(),
+                pageSizePreset = spec.pageSizePreset.name,
+                pageOrientation = spec.orientation.name.lowercase(),
+                coverColorHex = spec.coverColorHex,
+                folderId = spec.folderId,
+                thumbnailPath = thumbPath,
+                createdAt = now,
+                updatedAt = now,
+                lastOpenedAt = now,
+            )
+            db.dao().upsertDocument(docEntity)
+
+            if (spec.mode == DocumentMode.NOTEBOOK) {
+                db.dao().upsertPages(
+                    listOf(
+                        PageEntity(
+                            id = UUID.randomUUID().toString(),
+                            documentId = docId,
+                            pageIndex = 0,
+                            widthPt = baseW,
+                            heightPt = baseH,
+                            template = spec.template.name.lowercase(),
+                        ),
+                    ),
+                )
+            }
+
+            val defaultLayers = listOf(
+                LayerEntity("lyr_main_$docId", docId, "Layer 1", "ink", 0, true, false, 1f, "normal", false, false, false),
+                LayerEntity("lyr_ai_$docId", docId, "AI Notes", "ai_notes", 1, true, false, 1f, "normal", false, false, false),
+            )
+            db.dao().upsertLayers(defaultLayers)
+
+            withContext(Dispatchers.Main) {
+                openDocument(docId)
+            }
+        }
+    }
+
+    fun importDocumentFromUri(uri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val ctx = getApplication<Application>()
+            val resolver = ctx.contentResolver
+            val mime = resolver.getType(uri) ?: "application/pdf"
+            var displayName = "Document importat"
+            resolver.query(uri, null, null, null, null)?.use { cursor ->
+                val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (idx >= 0 && cursor.moveToFirst()) {
+                    displayName = cursor.getString(idx) ?: displayName
+                }
+            }
+
+            val docId = "doc_${UUID.randomUUID().toString().replace("-", "").take(12)}"
+            val importsDir = File(ctx.filesDir, "imports").apply { mkdirs() }
+            val destFile = File(importsDir, "${docId}_${displayName.replace(Regex("[^a-zA-Z0-9._-]"), "_")}")
+            resolver.openInputStream(uri)?.use { input ->
+                FileOutputStream(destFile).use { output -> input.copyTo(output) }
+            }
+
+            val now = System.currentTimeMillis()
+            val thumb = ThumbnailGenerator.generateAndSave(ctx, docId, DocumentMode.NOTEBOOK, "#38BDF8FF", emptyList())
+            val entity = DocumentEntity(
+                id = docId,
+                title = displayName,
+                mode = DocumentMode.NOTEBOOK.name.lowercase(),
+                defaultTemplate = PageTemplate.BLANK.name.lowercase(),
+                coverColorHex = "#38BDF8FF",
+                isImported = true,
+                importedFilePath = destFile.absolutePath,
+                importedMimeType = mime,
+                thumbnailPath = thumb,
+                createdAt = now,
+                updatedAt = now,
+                lastOpenedAt = now,
+            )
+            db.dao().upsertDocument(entity)
+            db.dao().upsertPages(
+                listOf(
+                    PageEntity(
+                        id = UUID.randomUUID().toString(),
+                        documentId = docId,
+                        pageIndex = 0,
+                        widthPt = PageSizePreset.A4.widthPt,
+                        heightPt = PageSizePreset.A4.heightPt,
+                        template = PageTemplate.BLANK.name.lowercase(),
+                        sourceAssetId = docId,
+                        sourcePageNumber = 1,
+                    ),
+                ),
+            )
+            db.dao().upsertLayers(
+                listOf(
+                    LayerEntity("lyr_main_$docId", docId, "Adnotări", "ink", 0, true, false, 1f, "normal", false, false, false),
+                    LayerEntity("lyr_ai_$docId", docId, "AI Notes", "ai_notes", 1, true, false, 1f, "normal", false, false, false),
+                ),
+            )
+            withContext(Dispatchers.Main) { openDocument(docId) }
+        }
+    }
+
+    fun openDocument(documentId: String) {
+        saveActiveDocumentThumbnailAsync()
+        viewModelScope.launch(Dispatchers.IO) {
+            val doc = db.dao().getDocumentById(documentId) ?: return@launch
+            db.dao().touchLastOpened(documentId, System.currentTimeMillis())
+
+            val mode = when (doc.mode) {
+                "notebook" -> DocumentMode.NOTEBOOK
+                "drawing" -> DocumentMode.DRAWING
+                else -> DocumentMode.SKETCH
+            }
+
+            val storedPages = db.dao().getPages(documentId).map { pe ->
+                NotebookPage(
+                    id = pe.id,
+                    pageIndex = pe.pageIndex,
+                    widthPt = pe.widthPt,
+                    heightPt = pe.heightPt,
+                    template = runCatching { PageTemplate.valueOf(pe.template.uppercase()) }.getOrDefault(PageTemplate.DOTTED),
+                    marginLeftRatio = pe.marginLeftRatio,
+                    marginRightRatio = pe.marginRightRatio,
+                    sourceAssetId = pe.sourceAssetId,
+                    sourcePageNumber = pe.sourcePageNumber,
+                )
+            }
+            val pages = if (mode == DocumentMode.NOTEBOOK && storedPages.isEmpty()) {
+                listOf(NotebookPage(pageIndex = 0))
+            } else {
+                storedPages
+            }
+
+            val storedLayers = db.dao().getLayers(documentId).map { le ->
+                CanvasLayer(
+                    layerId = le.layerId,
+                    name = le.name,
+                    kind = runCatching { LayerKind.valueOf(le.kind.uppercase()) }.getOrDefault(LayerKind.INK),
+                    order = le.sortOrder,
+                    visible = le.visible,
+                    locked = le.locked,
+                    opacity = le.opacity,
+                    blendMode = runCatching { BlendModeType.valueOf(le.blendMode.uppercase()) }.getOrDefault(BlendModeType.NORMAL),
+                    alphaLock = le.alphaLock,
+                    clippingMask = le.clippingMask,
+                    isReferenceLayer = le.isReferenceLayer,
+                )
+            }
+            val layers = storedLayers.ifEmpty {
+                listOf(
+                    CanvasLayer(layerId = "lyr_main_$documentId", name = "Layer 1", kind = LayerKind.INK, order = 0),
+                    CanvasLayer(layerId = "lyr_ai_$documentId", name = "AI Notes", kind = LayerKind.AI_NOTES, order = 1),
+                )
+            }
+
+            val storedScenes = db.dao().getScenes(documentId).map { se ->
+                CanvasScene(se.id, se.name, se.sortOrder, se.x, se.y, se.width, se.height)
+            }
+
+            val storedTapes = if (mode == DocumentMode.NOTEBOOK) {
+                db.dao().getSmartTapes(documentId).map { te ->
+                    SmartTapeBlock(
+                        tapeId = te.tapeId,
+                        documentId = te.documentId,
+                        pageIndex = te.pageIndex,
+                        layerId = te.layerId,
+                        bbox = BoundingBox(te.minX, te.minY, te.maxX, te.maxY),
+                        revealed = te.isRevealed,
+                    )
+                }
+            } else {
+                emptyList()
+            }
+
+            val storedLabels = db.dao().getCanvasTextLabels(documentId)
+            val storedAiCards = db.dao().getAiNoteCards(documentId).map { it.toDomainCard() }
+
+            val storedStrokes = db.dao().getStrokes(documentId).mapNotNull { se ->
+                runCatching {
+                    val pts = json.decodeFromString<List<StrokePoint>>(se.pointsJson)
+                    VectorStroke(
+                        strokeId = se.strokeId,
+                        layerId = se.layerId,
+                        tool = runCatching { BrushTool.valueOf(se.tool.uppercase()) }.getOrDefault(BrushTool.TECHNICAL_PEN),
+                        color = se.color,
+                        baseWidth = se.baseWidth,
+                        blendMode = runCatching { BlendModeType.valueOf(se.blendMode.uppercase()) }.getOrDefault(BlendModeType.NORMAL),
+                        createdAt = se.createdAt,
+                        audioOffsetMs = se.audioOffsetMs,
+                        bbox = BoundingBox(se.minX, se.minY, se.maxX, se.maxY),
+                        points = pts,
+                        pageIndex = se.pageIndex,
+                        shapeType = runCatching { ShapeType.valueOf(se.shapeType.uppercase()) }.getOrDefault(ShapeType.FREEHAND),
+                    )
+                }.getOrNull()
+            }
+
+            withContext(Dispatchers.Main) {
+                clearActiveCanvasState()
+                layerManager = LayerStackManager(layers)
+                pageManager = NotebookPageManager(pages.ifEmpty { listOf(NotebookPage(pageIndex = 0)) })
+                sceneNavigator = SceneNavigator(storedScenes)
+                for (s in storedStrokes) {
+                    loadedStrokes[s.strokeId] = s
+                    strokeRTree.insert(SpatialEntry(s.strokeId, s.bbox, s))
+                    undoStack.addLast(UndoableOp.StrokeAdded(s))
+                }
+
+                // Bug 1: Rebuild WorkspaceToolProfile strictly for this document's mode & coerce active tool
+                val profile = WorkspaceToolProfile.forMode(mode, _uiState.value.sketchSubMode)
+                val coercedTool = profile.coerceTool(_uiState.value.activeBrush.tool)
+                focusPenController.setActiveTool(coercedTool)
+                val coercedBrush = BrushEngine.defaultPreset(coercedTool)
+
+                // Frame page nicely in Notebook mode, or center origin in Endless Canvas
+                val initialViewport = if (mode == DocumentMode.NOTEBOOK) {
+                    CameraViewport(offsetX = 640f, offsetY = 60f, zoom = 1.15f)
+                } else {
+                    CameraViewport(offsetX = 640f, offsetY = 400f, zoom = 1.0f)
+                }
+
+                _uiState.update { st ->
+                    val tabs = if (st.openTabs.any { it.id == doc.id }) st.openTabs else st.openTabs + doc
+                    st.copy(
+                        currentScreen = AppScreen.EDITOR,
+                        openTabs = tabs,
+                        documentId = doc.id,
+                        documentTitle = doc.title,
+                        coverColorHex = doc.coverColorHex,
+                        mode = mode,
+                        toolProfile = profile,
+                        activeBrush = coercedBrush,
+                        layers = layerManager.getLayers(),
+                        activeLayerId = layerManager.getActiveLayer().layerId,
+                        pages = if (mode == DocumentMode.NOTEBOOK) pageManager.getPages() else emptyList(),
+                        activePageIndex = 0,
+                        scenes = sceneNavigator.getScenes(),
+                        smartTapes = storedTapes,
+                        canvasTextLabels = storedLabels,
+                        pinnedAiCards = storedAiCards,
+                        viewport = initialViewport,
+                        contentBounds = strokeRTree.contentBounds(),
+                        importedFilePath = doc.importedFilePath,
+                        selectedStrokeIds = emptySet(),
+                        floatingMathSuggestion = null,
+                        longPressedTape = null,
+                        showLayersDrawer = false,
+                        showPagesSidebar = false,
+                        showBrushPopover = false,
+                        showGridPopover = false,
+                        renderRevision = st.renderRevision + 1,
+                    )
+                }
+            }
+        }
+    }
+
+    fun closeTab(documentId: String) {
+        val current = _uiState.value
+        val remaining = current.openTabs.filterNot { it.id == documentId }
+        if (current.documentId == documentId) {
+            saveActiveDocumentThumbnailAsync()
+            if (remaining.isNotEmpty()) {
+                _uiState.update { it.copy(openTabs = remaining) }
+                openDocument(remaining.last().id)
+            } else {
+                _uiState.update {
+                    it.copy(openTabs = emptyList(), documentId = null, currentScreen = AppScreen.LIBRARY)
+                }
+            }
+        } else {
+            _uiState.update { it.copy(openTabs = remaining) }
+        }
+    }
+
+    fun renameDocument(id: String, newTitle: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            db.dao().renameDocument(id, newTitle, System.currentTimeMillis())
+        }
+    }
+
+    fun toggleFavorite(id: String, favorite: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) { db.dao().setFavorite(id, favorite) }
+    }
+
+    fun moveDocumentToFolder(id: String, folderId: String?) {
+        viewModelScope.launch(Dispatchers.IO) {
+            db.dao().moveDocumentToFolder(id, folderId, System.currentTimeMillis())
+        }
+    }
+
+    fun updateDocumentTags(id: String, tagsCsv: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            db.dao().updateTags(id, tagsCsv, System.currentTimeMillis())
+        }
+    }
+
+    fun duplicateDocument(sourceId: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val src = db.dao().getDocumentById(sourceId) ?: return@launch
+            val newId = "doc_${UUID.randomUUID().toString().replace("-", "").take(12)}"
+            val now = System.currentTimeMillis()
+            db.dao().upsertDocument(
+                src.copy(
+                    id = newId,
+                    title = "${src.title} (Copie)",
+                    createdAt = now,
+                    updatedAt = now,
+                    lastOpenedAt = now,
+                ),
+            )
+            val pages = db.dao().getPages(sourceId).map { it.copy(id = UUID.randomUUID().toString(), documentId = newId) }
+            val layers = db.dao().getLayers(sourceId).map { it.copy(layerId = "${it.layerId}_cp", documentId = newId) }
+            val strokes = db.dao().getStrokes(sourceId).map {
+                it.copy(strokeId = "str_${UUID.randomUUID().toString().take(12)}", documentId = newId, layerId = "${it.layerId}_cp")
+            }
+            val aiCards = db.dao().getAiNoteCards(sourceId).map {
+                it.copy(id = "ai_${UUID.randomUUID().toString().take(8)}", documentId = newId, layerId = "${it.layerId}_cp")
+            }
+            if (pages.isNotEmpty()) db.dao().upsertPages(pages)
+            if (layers.isNotEmpty()) db.dao().upsertLayers(layers)
+            if (strokes.isNotEmpty()) db.dao().upsertStrokes(strokes)
+            if (aiCards.isNotEmpty()) db.dao().upsertAiNoteCards(aiCards)
+        }
+    }
+
+    fun moveToTrash(id: String) {
+        closeTab(id)
+        viewModelScope.launch(Dispatchers.IO) { db.dao().moveToTrash(id, System.currentTimeMillis()) }
+    }
+
+    fun restoreFromTrash(id: String) {
+        viewModelScope.launch(Dispatchers.IO) { db.dao().restoreFromTrash(id) }
+    }
+
+    fun deleteDocumentPermanently(id: String) {
+        viewModelScope.launch(Dispatchers.IO) { db.dao().deleteDocumentPermanently(id) }
+    }
+
+    fun emptyTrash() {
+        viewModelScope.launch(Dispatchers.IO) { db.dao().emptyTrash() }
+    }
+
+    // --- Editor Controls & Viewport ---
+    fun onViewportChanged(viewport: CameraViewport) {
+        _uiState.update { it.copy(viewport = viewport) }
+    }
+
+    fun zoomIn(viewportWidthPx: Float, viewportHeightPx: Float) {
+        val st = _uiState.value
+        val maxZ = if (st.mode == DocumentMode.NOTEBOOK) 6.0f else 12.0f
+        val nextZoom = (st.viewport.zoom * 1.25f).coerceAtMost(maxZ)
+        val factor = nextZoom / st.viewport.zoom
+        val fx = viewportWidthPx * 0.5f
+        val fy = viewportHeightPx * 0.5f
+        _uiState.update {
+            it.copy(
+                viewport = CameraViewport(
+                    offsetX = fx - (fx - st.viewport.offsetX) * factor,
+                    offsetY = fy - (fy - st.viewport.offsetY) * factor,
+                    zoom = nextZoom,
+                ),
+            )
+        }
+    }
+
+    fun zoomOut(viewportWidthPx: Float, viewportHeightPx: Float) {
+        val st = _uiState.value
+        val minZ = if (st.mode == DocumentMode.NOTEBOOK) 0.5f else 0.08f
+        val nextZoom = (st.viewport.zoom * 0.8f).coerceAtLeast(minZ)
+        val factor = nextZoom / st.viewport.zoom
+        val fx = viewportWidthPx * 0.5f
+        val fy = viewportHeightPx * 0.5f
+        _uiState.update {
+            it.copy(
+                viewport = CameraViewport(
+                    offsetX = fx - (fx - st.viewport.offsetX) * factor,
+                    offsetY = fy - (fy - st.viewport.offsetY) * factor,
+                    zoom = nextZoom,
+                ),
+            )
+        }
+    }
+
+    fun resetZoomTo100(viewportWidthPx: Float, viewportHeightPx: Float) {
+        val st = _uiState.value
+        val next = if (st.mode == DocumentMode.NOTEBOOK) {
+            CameraViewport(offsetX = viewportWidthPx * 0.5f, offsetY = 60f, zoom = 1.0f)
+        } else {
+            CameraViewport(offsetX = viewportWidthPx * 0.5f, offsetY = viewportHeightPx * 0.5f, zoom = 1.0f)
+        }
+        _uiState.update { it.copy(viewport = next) }
+    }
+
+    fun jumpToMinimapNormalized(
+        normX: Float,
+        normY: Float,
+        worldBounds: BoundingBox,
+        viewportWidthPx: Float,
+        viewportHeightPx: Float,
+    ) {
+        val st = _uiState.value
+        val worldX = worldBounds.minX + normX * worldBounds.width
+        val worldY = worldBounds.minY + normY * worldBounds.height
+        _uiState.update {
+            it.copy(
+                viewport = st.viewport.copy(
+                    offsetX = viewportWidthPx * 0.5f - worldX * st.viewport.zoom,
+                    offsetY = viewportHeightPx * 0.5f - worldY * st.viewport.zoom,
+                ),
+            )
+        }
+    }
+
+    fun updatePenSettings(newSettings: FocusPenSettings) {
+        focusPenController.updateSettings(newSettings)
+        _uiState.update { it.copy(penSettings = newSettings) }
+    }
+
+    fun toggleDarkMode() {
+        _uiState.update { it.copy(isDarkMode = !it.isDarkMode) }
+    }
+
+    fun toggleFocusMode() {
+        _uiState.update { it.copy(isFocusMode = !it.isFocusMode) }
+    }
+
+    fun toggleLayersDrawer() {
+        _uiState.update { it.copy(showLayersDrawer = !it.showLayersDrawer, showPagesSidebar = false) }
+    }
+
+    fun togglePagesSidebar() {
+        _uiState.update { it.copy(showPagesSidebar = !it.showPagesSidebar, showLayersDrawer = false) }
+    }
+
+    fun toggleColorPicker() { _uiState.update { it.copy(showColorPicker = !it.showColorPicker, showBrushPopover = false) } }
+    fun toggleBrushPopover() { _uiState.update { it.copy(showBrushPopover = !it.showBrushPopover, showColorPicker = false, showGridPopover = false) } }
+    fun toggleGridPopover() { _uiState.update { it.copy(showGridPopover = !it.showGridPopover, showBrushPopover = false) } }
+    fun toggleMathDialog() { _uiState.update { it.copy(showMathDialog = !it.showMathDialog) } }
+    fun toggleAiDialog() { _uiState.update { it.copy(showAiDialog = !it.showAiDialog) } }
+    fun toggleEyedropper() { _uiState.update { it.copy(eyedropperActive = !it.eyedropperActive) } }
+    fun toggleToolbarDockEdge() { _uiState.update { it.copy(toolbarDockedBottom = !it.toolbarDockedBottom) } }
+    fun setSyncBackendUrl(url: String) { _uiState.update { it.copy(syncBackendUrl = url) } }
+
+    fun setBrushOpacity(opacity: Float) {
+        _uiState.update { it.copy(activeBrush = it.activeBrush.copy(opacity = opacity.coerceIn(0.1f, 1f))) }
+    }
+
+    fun setBrushStabilizer(strength: Float) {
+        _uiState.update { it.copy(activeBrush = it.activeBrush.copy(stabilizerStrength = strength.coerceIn(0f, 0.9f))) }
+    }
+
+    fun setBrushPressureCurve(curve: PressureCurve) {
+        val nextSettings = _uiState.value.penSettings.copy(pressureCurve = curve)
+        focusPenController.updateSettings(nextSettings)
+        _uiState.update {
+            it.copy(
+                penSettings = nextSettings,
+                activeBrush = it.activeBrush.copy(pressureCurve = curve),
+            )
+        }
+    }
+
+    fun setHighlighterAutoStraight(enabled: Boolean) {
+        _uiState.update { it.copy(highlighterAutoStraight = enabled) }
+    }
+
+    fun saveFavoriteBrushPreset(label: String) {
+        val st = _uiState.value
+        val b = st.activeBrush
+        val entity = BrushPresetEntity(
+            id = "pr_${UUID.randomUUID().toString().take(8)}",
+            label = label,
+            tool = b.tool.name,
+            colorHex = st.activeColorHex,
+            baseWidth = b.baseWidth,
+            opacity = b.opacity,
+            stabilizerStrength = b.stabilizerStrength,
+            pressureCurve = b.pressureCurve.name,
+            sortOrder = st.favoriteBrushPresets.size,
+        )
+        viewModelScope.launch(Dispatchers.IO) { db.dao().upsertBrushPreset(entity) }
+    }
+
+    fun applyFavoriteBrushPreset(entity: BrushPresetEntity) {
+        val tool = runCatching { BrushTool.valueOf(entity.tool) }.getOrDefault(BrushTool.TECHNICAL_PEN)
+        val curve = runCatching { PressureCurve.valueOf(entity.pressureCurve) }.getOrDefault(PressureCurve.LINEAR)
+        val preset = BrushEngine.defaultPreset(tool).copy(
+            baseWidth = entity.baseWidth,
+            opacity = entity.opacity,
+            stabilizerStrength = entity.stabilizerStrength,
+            pressureCurve = curve,
+        )
+        focusPenController.setActiveTool(tool)
+        _uiState.update { it.copy(activeBrush = preset, activeColorHex = entity.colorHex) }
+    }
+
+    fun deleteFavoriteBrushPreset(id: String) {
+        viewModelScope.launch(Dispatchers.IO) { db.dao().deleteBrushPreset(id) }
+    }
+
+    fun onEyedropperSampled(hexRgba: String) {
+        selectColor(hexRgba)
+        _uiState.update { it.copy(eyedropperActive = false) }
+    }
+
+    fun updateGridConfig(cfg: GridConfig) {
+        _uiState.update { it.copy(grid = cfg) }
+    }
+
+    // --- Semantic Lasso, Interactive MathResultObject & AI Note Card Actions ---
+    fun setLassoSelection(
+        ids: Set<String>,
+        labelIds: Set<String> = emptySet(),
+        aiCardIds: Set<String> = emptySet(),
+    ) {
+        _uiState.update {
+            it.copy(
+                selectedStrokeIds = ids,
+                selectedMathLabelIds = labelIds,
+                selectedMathLabelId = if (ids.isEmpty() && aiCardIds.isEmpty() && labelIds.size == 1) labelIds.first() else null,
+                selectedAiCardIds = aiCardIds,
+                selectedAiCardId = if (ids.isEmpty() && labelIds.isEmpty() && aiCardIds.size == 1) aiCardIds.first() else null,
+            )
+        }
+    }
+
+    fun selectMathLabel(id: String?) {
+        _uiState.update {
+            it.copy(
+                selectedMathLabelId = id,
+                selectedMathLabelIds = if (id != null) setOf(id) else emptySet(),
+                selectedAiCardId = if (id != null) null else it.selectedAiCardId,
+                selectedAiCardIds = if (id != null) emptySet() else it.selectedAiCardIds,
+            )
+        }
+    }
+
+    fun selectAiCard(id: String?) {
+        _uiState.update {
+            it.copy(
+                selectedAiCardId = id,
+                selectedAiCardIds = if (id != null) setOf(id) else emptySet(),
+                selectedMathLabelId = if (id != null) null else it.selectedMathLabelId,
+                selectedMathLabelIds = if (id != null) emptySet() else it.selectedMathLabelIds,
+            )
+        }
+    }
+
+    fun updateAiCardLive(updated: PinnedAiNoteCard) {
+        _uiState.update { st ->
+            st.copy(
+                pinnedAiCards = st.pinnedAiCards.map { if (it.cardId == updated.cardId) updated else it },
+                renderRevision = st.renderRevision + 1,
+            )
+        }
+    }
+
+    fun commitAiCardTransform(before: PinnedAiNoteCard, after: PinnedAiNoteCard) {
+        val docId = _uiState.value.documentId ?: return
+        undoStack.addLast(UndoableOp.AiCardUpdated(before, after))
+        redoStack.clear()
+        updateAiCardLive(after)
+        viewModelScope.launch(Dispatchers.IO) {
+            db.dao().upsertAiNoteCard(after.toEntity(docId))
+        }
+    }
+
+    fun toggleAiCardCollapsed(id: String) {
+        val st = _uiState.value
+        val docId = st.documentId ?: return
+        val existing = st.pinnedAiCards.firstOrNull { it.cardId == id } ?: return
+        var updated = existing.copy(isCollapsed = !existing.isCollapsed)
+        if (st.mode == DocumentMode.NOTEBOOK) {
+            val pageBounds = NotebookPageLayout.pageBounds(st.pages, updated.pageIndex)
+                ?: NotebookPageLayout.allPageBounds(st.pages).firstOrNull()?.second
+            if (pageBounds != null) {
+                updated = updated.clampedInside(pageBounds)
+            }
+        }
+        undoStack.addLast(UndoableOp.AiCardUpdated(existing, updated))
+        redoStack.clear()
+        updateAiCardLive(updated)
+        viewModelScope.launch(Dispatchers.IO) {
+            db.dao().upsertAiNoteCard(updated.toEntity(docId))
+        }
+    }
+
+    fun startEditingAiCard(id: String) {
+        _uiState.update { it.copy(editingAiCardId = id) }
+    }
+
+    fun dismissEditingAiCard() {
+        _uiState.update { it.copy(editingAiCardId = null) }
+    }
+
+    fun saveEditedAiCard(id: String, newTitle: String, newMarkdown: String) {
+        val st = _uiState.value
+        val docId = st.documentId ?: return
+        val existing = st.pinnedAiCards.firstOrNull { it.cardId == id } ?: return
+        val updated = existing.copy(
+            title = newTitle.trim().ifEmpty { existing.title },
+            markdownBody = newMarkdown.trim(),
+        )
+        undoStack.addLast(UndoableOp.AiCardUpdated(existing, updated))
+        redoStack.clear()
+        _uiState.update { cur ->
+            cur.copy(
+                pinnedAiCards = cur.pinnedAiCards.map { if (it.cardId == id) updated else it },
+                editingAiCardId = null,
+                renderRevision = cur.renderRevision + 1,
+            )
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            db.dao().upsertAiNoteCard(updated.toEntity(docId))
+        }
+    }
+
+    fun deleteAiCard(id: String) {
+        val removed = _uiState.value.pinnedAiCards.firstOrNull { it.cardId == id } ?: return
+        undoStack.addLast(UndoableOp.AiCardDeleted(removed))
+        redoStack.clear()
+        _uiState.update { st ->
+            st.copy(
+                pinnedAiCards = st.pinnedAiCards.filterNot { it.cardId == id },
+                selectedAiCardId = if (st.selectedAiCardId == id) null else st.selectedAiCardId,
+                selectedAiCardIds = st.selectedAiCardIds - id,
+                editingAiCardId = if (st.editingAiCardId == id) null else st.editingAiCardId,
+                renderRevision = st.renderRevision + 1,
+            )
+        }
+        viewModelScope.launch(Dispatchers.IO) { db.dao().deleteAiNoteCard(id) }
+    }
+
+    fun updateMathLabel(updated: CanvasTextLabelEntity) {
+        _uiState.update { st ->
+            st.copy(
+                canvasTextLabels = st.canvasTextLabels.map { if (it.id == updated.id) updated else it },
+                renderRevision = st.renderRevision + 1,
+            )
+        }
+        viewModelScope.launch(Dispatchers.IO) { db.dao().upsertCanvasTextLabel(updated) }
+    }
+
+    fun adjustSelectedMathLabelFontSize(deltaSp: Float) {
+        val st = _uiState.value
+        val id = st.selectedMathLabelId ?: return
+        val lbl = st.canvasTextLabels.firstOrNull { it.id == id } ?: return
+        val nextSp = (lbl.fontSizeSp + deltaSp).coerceIn(14f, 96f)
+        val estW = (lbl.text.length * nextSp * 0.62f).coerceIn(80f, 640f)
+        val estH = (nextSp * 1.45f).coerceAtLeast(28f)
+        updateMathLabel(lbl.copy(fontSizeSp = nextSp, width = estW, height = estH))
+    }
+
+    fun recolorSelectedMathLabel() {
+        val st = _uiState.value
+        val id = st.selectedMathLabelId ?: return
+        val lbl = st.canvasTextLabels.firstOrNull { it.id == id } ?: return
+        updateMathLabel(lbl.copy(colorHex = st.activeColorHex))
+    }
+
+    fun duplicateSelectedMathLabel() {
+        val st = _uiState.value
+        val id = st.selectedMathLabelId ?: return
+        val src = st.canvasTextLabels.firstOrNull { it.id == id } ?: return
+        val copy = src.copy(
+            id = "lbl_${UUID.randomUUID().toString().take(8)}",
+            worldX = src.worldX + 28f,
+            worldY = src.worldY + 34f,
+            createdAt = System.currentTimeMillis(),
+        )
+        _uiState.update {
+            it.copy(
+                canvasTextLabels = it.canvasTextLabels + copy,
+                selectedMathLabelId = copy.id,
+                selectedMathLabelIds = setOf(copy.id),
+                renderRevision = it.renderRevision + 1,
+            )
+        }
+        viewModelScope.launch(Dispatchers.IO) { db.dao().upsertCanvasTextLabel(copy) }
+    }
+
+    fun deleteMathLabel(id: String) {
+        val removed = _uiState.value.canvasTextLabels.firstOrNull { it.id == id } ?: return
+        undoStack.addLast(UndoableOp.LabelDeleted(removed))
+        redoStack.clear()
+        _uiState.update { st ->
+            st.copy(
+                canvasTextLabels = st.canvasTextLabels.filterNot { it.id == id },
+                selectedMathLabelId = if (st.selectedMathLabelId == id) null else st.selectedMathLabelId,
+                selectedMathLabelIds = st.selectedMathLabelIds - id,
+                renderRevision = st.renderRevision + 1,
+            )
+        }
+        viewModelScope.launch(Dispatchers.IO) { db.dao().deleteCanvasTextLabel(id) }
+    }
+
+    fun startEditingSelectedMathLabel() {
+        val st = _uiState.value
+        val id = st.selectedMathLabelId ?: return
+        val lbl = st.canvasTextLabels.firstOrNull { it.id == id } ?: return
+        val seed = lbl.sourceEquationId?.takeIf { it.isNotBlank() } ?: lbl.text.removePrefix("=").trim()
+        _uiState.update {
+            it.copy(
+                editingMathLabelId = id,
+                mathDialogInitialText = seed,
+                showMathDialog = true,
+            )
+        }
+    }
+
+    fun duplicateSelectedStrokes() {
+        val st = _uiState.value
+        val docId = st.documentId
+        val ids = st.selectedStrokeIds
+        val lblIds = st.selectedMathLabelIds
+        val aiIds = st.selectedAiCardIds
+        if (ids.isEmpty() && lblIds.isEmpty() && aiIds.isEmpty()) return
+        val newIds = mutableSetOf<String>()
+        for (id in ids) {
+            val src = loadedStrokes[id] ?: continue
+            val shiftedPts = src.points.map { it.copy(x = it.x + 24f, y = it.y + 24f) }
+            val copy = src.copy(
+                strokeId = "str_${UUID.randomUUID().toString().replace("-", "").take(12)}",
+                bbox = BoundingBox.fromPoints(shiftedPts),
+                points = shiftedPts,
+            )
+            onStrokeCommitted(copy)
+            newIds += copy.strokeId
+        }
+        val newLabelCopies = mutableListOf<CanvasTextLabelEntity>()
+        for (lid in lblIds) {
+            val src = st.canvasTextLabels.firstOrNull { it.id == lid } ?: continue
+            val copy = src.copy(
+                id = "lbl_${UUID.randomUUID().toString().take(8)}",
+                worldX = src.worldX + 24f,
+                worldY = src.worldY + 24f,
+                createdAt = System.currentTimeMillis(),
+            )
+            newLabelCopies += copy
+            viewModelScope.launch(Dispatchers.IO) { db.dao().upsertCanvasTextLabel(copy) }
+        }
+        val newAiCopies = mutableListOf<PinnedAiNoteCard>()
+        for (aid in aiIds) {
+            val src = st.pinnedAiCards.firstOrNull { it.cardId == aid } ?: continue
+            var copy = src.copy(
+                cardId = "ai_${UUID.randomUUID().toString().take(8)}",
+                cardX = src.cardX + 24f,
+                cardY = src.cardY + 24f,
+            )
+            if (st.mode == DocumentMode.NOTEBOOK) {
+                val pageBounds = NotebookPageLayout.pageBounds(st.pages, copy.pageIndex)
+                if (pageBounds != null) copy = copy.clampedInside(pageBounds)
+            }
+            newAiCopies += copy
+            undoStack.addLast(UndoableOp.AiCardAdded(copy))
+            redoStack.clear()
+            if (docId != null) {
+                viewModelScope.launch(Dispatchers.IO) { db.dao().upsertAiNoteCard(copy.toEntity(docId)) }
+            }
+        }
+        _uiState.update {
+            it.copy(
+                selectedStrokeIds = newIds,
+                canvasTextLabels = it.canvasTextLabels + newLabelCopies,
+                selectedMathLabelIds = newLabelCopies.map { c -> c.id }.toSet(),
+                pinnedAiCards = it.pinnedAiCards + newAiCopies,
+                selectedAiCardIds = newAiCopies.map { c -> c.cardId }.toSet(),
+                selectedAiCardId = if (newIds.isEmpty() && newLabelCopies.isEmpty() && newAiCopies.size == 1) newAiCopies.first().cardId else null,
+                renderRevision = it.renderRevision + 1,
+            )
+        }
+    }
+
+    fun recolorSelectedStrokes() {
+        val docId = _uiState.value.documentId ?: return
+        val color = _uiState.value.activeColorHex
+        for (id in _uiState.value.selectedStrokeIds) {
+            val src = loadedStrokes[id] ?: continue
+            val updated = src.copy(color = color)
+            loadedStrokes[id] = updated
+            strokeRTree.insert(SpatialEntry(id, updated.bbox, updated))
+            viewModelScope.launch(Dispatchers.IO) {
+                db.dao().upsertStroke(
+                    StrokeEntity(
+                        updated.strokeId, docId, updated.layerId, updated.pageIndex,
+                        updated.tool.name.lowercase(), updated.color, updated.baseWidth,
+                        updated.blendMode.name.lowercase(), updated.createdAt, updated.audioOffsetMs,
+                        updated.bbox.minX, updated.bbox.minY, updated.bbox.maxX, updated.bbox.maxY,
+                        json.encodeToString(updated.points),
+                        updated.shapeType.name.lowercase(),
+                    ),
+                )
+            }
+        }
+        val lblIds = _uiState.value.selectedMathLabelIds
+        if (lblIds.isNotEmpty()) {
+            _uiState.update { st ->
+                st.copy(
+                    canvasTextLabels = st.canvasTextLabels.map { lbl ->
+                        if (lbl.id in lblIds) {
+                            val u = lbl.copy(colorHex = color)
+                            viewModelScope.launch(Dispatchers.IO) { db.dao().upsertCanvasTextLabel(u) }
+                            u
+                        } else lbl
+                    },
+                )
+            }
+        }
+        bumpRenderRevision()
+    }
+
+    fun deleteSelectedStrokes() {
+        val ids = _uiState.value.selectedStrokeIds
+        for (id in ids) {
+            strokeRTree.remove(id)
+            loadedStrokes.remove(id)
+            viewModelScope.launch(Dispatchers.IO) { db.dao().deleteStroke(id) }
+        }
+        val lblIds = _uiState.value.selectedMathLabelIds
+        for (lid in lblIds) {
+            deleteMathLabel(lid)
+        }
+        val aiIds = _uiState.value.selectedAiCardIds
+        for (aid in aiIds) {
+            deleteAiCard(aid)
+        }
+        _uiState.update {
+            it.copy(
+                selectedStrokeIds = emptySet(),
+                selectedMathLabelIds = emptySet(),
+                selectedMathLabelId = null,
+                selectedAiCardIds = emptySet(),
+                selectedAiCardId = null,
+            )
+        }
+        bumpRenderRevision()
+    }
+
+    // --- Bug 1: Sketch Sub-Mode Switcher (Artsy | Engineering) & Shape Snap Toggle ---
+    fun setSketchSubMode(subMode: SketchSubMode) {
+        val st = _uiState.value
+        if (st.mode != DocumentMode.SKETCH) return
+        val nextProfile = WorkspaceToolProfile.forMode(DocumentMode.SKETCH, subMode)
+        val coercedTool = nextProfile.coerceTool(st.activeBrush.tool)
+        focusPenController.setActiveTool(coercedTool)
+        _uiState.update {
+            it.copy(
+                sketchSubMode = subMode,
+                toolProfile = nextProfile,
+                activeBrush = BrushEngine.defaultPreset(coercedTool),
+                showBrushPopover = false,
+            )
+        }
+    }
+
+    fun setShapeSnapEnabled(enabled: Boolean) {
+        _uiState.update { it.copy(shapeSnapEnabled = enabled) }
+    }
+
+    fun setScribbleToEraseEnabled(enabled: Boolean) {
+        _uiState.update { it.copy(scribbleToEraseEnabled = enabled) }
+    }
+
+    fun setShowPerfHud(enabled: Boolean) {
+        _uiState.update { it.copy(showPerfHud = enabled) }
+    }
+
+    fun updatePerfMetrics(metrics: CanvasPerfMetrics) {
+        _uiState.update { it.copy(perfMetrics = metrics) }
+    }
+
+    fun showTransientHud(text: String) {
+        hudClearJob?.cancel()
+        _uiState.update { it.copy(hudToastText = text) }
+        hudClearJob = viewModelScope.launch {
+            delay(1100L)
+            _uiState.update { it.copy(hudToastText = null) }
+        }
+    }
+
+    fun executeFocusPenHardwareCommand(cmd: FocusPenHardwareCommand) {
+        val st = _uiState.value
+        when (cmd) {
+            is FocusPenHardwareCommand.ExecuteMappedAction -> {
+                when (cmd.action) {
+                    FocusPenMappedAction.TOGGLE_ERASER -> {
+                        val isEraser = st.activeBrush.tool == BrushTool.ERASER_STROKE || st.activeBrush.tool == BrushTool.ERASER_PARTIAL
+                        val target = if (isEraser) st.toolProfile.defaultTool else BrushTool.ERASER_STROKE
+                        selectBrush(target)
+                        showTransientHud(if (isEraser) "Instrument: ${target.name.lowercase()}" else "Gumă activată")
+                    }
+                    FocusPenMappedAction.TOGGLE_LASSO -> {
+                        val isLasso = st.activeBrush.tool == BrushTool.SEMANTIC_LASSO
+                        val target = if (isLasso) st.toolProfile.defaultTool else BrushTool.SEMANTIC_LASSO
+                        selectBrush(target)
+                        showTransientHud(if (isLasso) "Instrument restaurat" else "Lasso activat")
+                    }
+                    FocusPenMappedAction.UNDO -> {
+                        undo()
+                        showTransientHud("Undo ↶")
+                    }
+                    FocusPenMappedAction.COLOR_PICKER -> {
+                        toggleColorPicker()
+                        showTransientHud("Color Picker")
+                    }
+                    FocusPenMappedAction.RADIAL_MENU -> {
+                        _uiState.update { it.copy(radialMenu = RadialMenuState(true, 640f, 380f)) }
+                    }
+                }
+            }
+            is FocusPenHardwareCommand.BarrelSwipe -> {
+                val delta = if (cmd.direction > 0) 0.25f else -0.25f
+                applyBarrelSlide(st.penSettings.slideTarget, delta)
+            }
+            is FocusPenHardwareCommand.OpenRadialMenu -> {
+                if (st.penSettings.gentlePinchOpensRadialMenu) {
+                    _uiState.update { it.copy(radialMenu = RadialMenuState(true, 640f, 380f)) }
+                }
+            }
+        }
+    }
+
+    // --- Bug 2: Smart Tape Strict Per-Document & Per-Page Persistence + Reveal/Hide/Delete ---
+    fun createSmartTape(bbox: BoundingBox) {
+        val st = _uiState.value
+        val docId = st.documentId ?: return
+        if (st.mode != DocumentMode.NOTEBOOK) return
+        val tape = SmartTapeBlock(
+            tapeId = "tap_${UUID.randomUUID().toString().take(8)}",
+            documentId = docId,
+            pageIndex = st.activePageIndex,
+            layerId = st.activeLayerId,
+            bbox = bbox,
+            revealed = false,
+        )
+        _uiState.update { it.copy(smartTapes = it.smartTapes + tape, renderRevision = it.renderRevision + 1) }
+        viewModelScope.launch(Dispatchers.IO) {
+            db.dao().upsertSmartTape(
+                SmartTapeEntity(
+                    tapeId = tape.tapeId,
+                    documentId = docId,
+                    pageIndex = tape.pageIndex,
+                    layerId = tape.layerId,
+                    minX = bbox.minX,
+                    minY = bbox.minY,
+                    maxX = bbox.maxX,
+                    maxY = bbox.maxY,
+                    isRevealed = false,
+                    createdAt = System.currentTimeMillis(),
+                ),
+            )
+        }
+    }
+
+    fun toggleSmartTape(tape: SmartTapeBlock) {
+        val nextRevealed = !tape.revealed
+        _uiState.update { st ->
+            st.copy(
+                smartTapes = st.smartTapes.map { if (it.tapeId == tape.tapeId) it.copy(revealed = nextRevealed) else it },
+                renderRevision = st.renderRevision + 1,
+            )
+        }
+        viewModelScope.launch(Dispatchers.IO) { db.dao().setSmartTapeRevealed(tape.tapeId, nextRevealed) }
+    }
+
+    fun showSmartTapeContextMenu(tape: SmartTapeBlock, screenX: Float, screenY: Float) {
+        _uiState.update { it.copy(longPressedTape = Triple(tape, screenX, screenY)) }
+    }
+
+    fun dismissSmartTapeContextMenu() {
+        _uiState.update { it.copy(longPressedTape = null) }
+    }
+
+    fun deleteSmartTape(tapeId: String) {
+        _uiState.update { st ->
+            st.copy(
+                smartTapes = st.smartTapes.filterNot { it.tapeId == tapeId },
+                longPressedTape = if (st.longPressedTape?.first?.tapeId == tapeId) null else st.longPressedTape,
+                renderRevision = st.renderRevision + 1,
+            )
+        }
+        viewModelScope.launch(Dispatchers.IO) { db.dao().deleteSmartTape(tapeId) }
+    }
+
+    fun toggleRevealAllSmartTapesOnPage() {
+        val st = _uiState.value
+        val docId = st.documentId ?: return
+        val pageIdx = st.activePageIndex
+        val pageTapes = st.smartTapes.filter { it.pageIndex == pageIdx }
+        val nextRevealed = pageTapes.any { !it.revealed }
+        _uiState.update { cur ->
+            cur.copy(
+                smartTapes = cur.smartTapes.map {
+                    if (it.pageIndex == pageIdx) it.copy(revealed = nextRevealed) else it
+                },
+                renderRevision = cur.renderRevision + 1,
+            )
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            db.dao().setAllSmartTapesRevealed(docId, pageIdx, nextRevealed)
+        }
+    }
+
+    fun deleteAllSmartTapesOnPage() {
+        val st = _uiState.value
+        val docId = st.documentId ?: return
+        val pageIdx = st.activePageIndex
+        _uiState.update { cur ->
+            cur.copy(
+                smartTapes = cur.smartTapes.filterNot { it.pageIndex == pageIdx },
+                longPressedTape = null,
+                renderRevision = cur.renderRevision + 1,
+            )
+        }
+        viewModelScope.launch(Dispatchers.IO) { db.dao().deleteAllSmartTapesForPage(docId, pageIdx) }
+    }
+
+    // --- Bug 3: Hybrid Offline Math Notes (Auto '=' detect + ML Kit OCR + Insert Label) ---
+    fun dismissFloatingMathSuggestion() {
+        _uiState.update { it.copy(floatingMathSuggestion = null) }
+    }
+
+    fun openMathDialogWithExpression(expr: String = "") {
+        _uiState.update {
+            it.copy(
+                mathDialogInitialText = expr,
+                floatingMathSuggestion = null,
+                showMathDialog = true,
+            )
+        }
+    }
+
+    fun insertMathResultOnCanvas(
+        text: String,
+        worldX: Float? = null,
+        worldY: Float? = null,
+        sourceEquation: String? = null,
+        sourceAlreadyHasEquals: Boolean = false,
+    ) {
+        val st = _uiState.value
+        val docId = st.documentId ?: return
+        val formattedText = OfflineMathEvaluator.formatInsertionText(text, sourceEndsWithEquals = sourceAlreadyHasEquals)
+        val editId = st.editingMathLabelId
+        if (editId != null) {
+            val existing = st.canvasTextLabels.firstOrNull { it.id == editId }
+            if (existing != null) {
+                val estW = (formattedText.length * existing.fontSizeSp * 0.62f).coerceIn(80f, 640f)
+                val updated = existing.copy(
+                    text = formattedText,
+                    width = estW,
+                    sourceEquationId = sourceEquation ?: existing.sourceEquationId,
+                )
+                _uiState.update { it.copy(editingMathLabelId = null) }
+                updateMathLabel(updated)
+                return
+            }
+        }
+
+        val sug = st.floatingMathSuggestion
+        val (tx, ty) = when {
+            worldX != null && worldY != null -> worldX to worldY
+            sug != null -> sug.worldAnchorX to sug.worldAnchorY
+            else -> st.viewport.screenToWorld(520f, 360f)
+        }
+        val fontSize = (st.activeBrush.baseWidth * 5.5f).coerceIn(22f, 44f)
+        val estW = (formattedText.length * fontSize * 0.62f).coerceIn(90f, 600f)
+        val estH = (fontSize * 1.45f).coerceAtLeast(32f)
+        val entity = CanvasTextLabelEntity(
+            id = "lbl_${UUID.randomUUID().toString().take(8)}",
+            documentId = docId,
+            pageIndex = st.activePageIndex,
+            layerId = st.activeLayerId,
+            text = formattedText,
+            worldX = tx,
+            worldY = ty,
+            width = estW,
+            height = estH,
+            fontSizeSp = fontSize,
+            scale = 1.0f,
+            rotationDeg = 0f,
+            colorHex = st.activeColorHex,
+            sourceEquationId = sourceEquation ?: sug?.recognizedExpression,
+            createdAt = System.currentTimeMillis(),
+        )
+        _uiState.update {
+            it.copy(
+                canvasTextLabels = it.canvasTextLabels + entity,
+                selectedMathLabelId = entity.id,
+                selectedMathLabelIds = setOf(entity.id),
+                editingMathLabelId = null,
+                floatingMathSuggestion = null,
+                renderRevision = it.renderRevision + 1,
+            )
+        }
+        viewModelScope.launch(Dispatchers.IO) { db.dao().upsertCanvasTextLabel(entity) }
+    }
+
+    fun calculateSelectedLassoStrokes() {
+        val selected = _uiState.value.selectedStrokeIds.mapNotNull { loadedStrokes[it] }
+        if (selected.isEmpty()) {
+            openMathDialogWithExpression("")
+            return
+        }
+        viewModelScope.launch {
+            val recognized = mathRecognizer.recognizeStrokes(selected)
+            openMathDialogWithExpression(recognized ?: "")
+        }
+    }
+
+    private fun scheduleEqualsAutoDetect() {
+        val st = _uiState.value
+        if (!st.toolProfile.hasCapability(WorkspaceCapability.MATH_FX)) return
+        val recent = loadedStrokes.values.toList()
+        val detected = EqualsSignDetector.detectFromRecentStrokes(recent) ?: return
+
+        equalsDetectJob?.cancel()
+        equalsDetectJob = viewModelScope.launch {
+            delay(650L)
+            val eqStrokes = strokeRTree.query(detected.equationRegionBounds)
+                .map { it.payload }
+                .filter { it.strokeId !in detected.equalsStrokeIds }
+                .sortedBy { it.bbox.minX }
+            if (eqStrokes.isEmpty()) return@launch
+
+            val recognized = mathRecognizer.recognizeStrokes(eqStrokes)?.trim()
+            if (recognized.isNullOrBlank()) return@launch
+
+            // Bug 4: Strictly reject single letters ('e', 'f', 't', 'E', 'F') and ordinary words!
+            val knownPageVars = st.canvasTextLabels
+                .mapNotNull { it.sourceEquationId }
+                .flatMap { src ->
+                    OfflineMathEvaluator.evaluateScript(src).finalVariables.keys
+                }
+                .toSet()
+            if (!OfflineMathEvaluator.isValidAutoMathExpression(recognized, knownPageVars)) {
+                return@launch
+            }
+
+            val summary = OfflineMathEvaluator.evaluateScript(recognized)
+            val answer = summary.latestDisplayAnswer?.takeIf { it.isNotBlank() }
+            if (answer == null && summary.latestPlot == null) {
+                return@launch
+            }
+
+            _uiState.update {
+                it.copy(
+                    floatingMathSuggestion = FloatingMathSuggestion(
+                        recognizedExpression = recognized,
+                        computedAnswer = answer,
+                        isPlotCandidate = summary.latestPlot != null,
+                        worldAnchorX = detected.resultAnchorX,
+                        worldAnchorY = detected.resultAnchorY,
+                        errorHint = null,
+                    ),
+                )
+            }
+        }
+    }
+
+    fun toggleAudioRecording() {
+        val docId = _uiState.value.documentId ?: return
+        if (audioEngine.isRecording) {
+            audioEngine.stopRecording()
+            _uiState.update { it.copy(isAudioRecording = false) }
+        } else {
+            val res = audioEngine.startRecording(docId)
+            _uiState.update { it.copy(isAudioRecording = res.isSuccess) }
+        }
+    }
+
+    fun playDocumentAudioFromStart() {
+        val docId = _uiState.value.documentId ?: return
+        audioEngine.seekAndPlay(docId, 0L)
+    }
+
+    fun pinAiExplainCard(mode: String, title: String, markdown: String, viewportWidthPx: Float, viewportHeightPx: Float) {
+        val st = _uiState.value
+        val docId = st.documentId ?: return
+        val vp = st.viewport
+        val (cx, cy) = vp.screenToWorld(viewportWidthPx * 0.5f, viewportHeightPx * 0.45f)
+        val aiLayerId = st.layers.firstOrNull { it.kind == LayerKind.AI_NOTES }?.layerId ?: "lyr_ai_$docId"
+        val estimatedLines = (markdown.length / 36 + markdown.count { it == '\n' } + 2).coerceIn(3, 14)
+        val initHeight = (46f + estimatedLines * 17f).coerceIn(120f, 340f)
+        var card = PinnedAiNoteCard(
+            layerId = aiLayerId,
+            pageIndex = st.activePageIndex,
+            mode = mode,
+            title = title,
+            markdownBody = markdown,
+            anchorX = cx - 40f,
+            anchorY = cy,
+            cardX = cx - 140f,
+            cardY = cy - initHeight * 0.45f,
+            width = 300f,
+            height = initHeight,
+            scale = 1.0f,
+            isCollapsed = false,
+            sourceRef = SpatialSourceRef.CanvasRegion("cls_pin", cx, cy, vp.zoom),
+        )
+        if (st.mode == DocumentMode.NOTEBOOK) {
+            val pageBounds = NotebookPageLayout.pageBounds(st.pages, st.activePageIndex)
+                ?: NotebookPageLayout.allPageBounds(st.pages).firstOrNull()?.second
+            if (pageBounds != null) {
+                card = card.clampedInside(pageBounds)
+            }
+        }
+        undoStack.addLast(UndoableOp.AiCardAdded(card))
+        redoStack.clear()
+        _uiState.update {
+            it.copy(
+                pinnedAiCards = it.pinnedAiCards + card,
+                selectedAiCardId = card.cardId,
+                selectedAiCardIds = setOf(card.cardId),
+                selectedMathLabelId = null,
+                selectedMathLabelIds = emptySet(),
+                renderRevision = it.renderRevision + 1,
+            )
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            db.dao().upsertAiNoteCard(card.toEntity(docId))
+        }
+    }
+
+    private fun PinnedAiNoteCard.toEntity(documentId: String): CanvasAiNoteEntity {
+        val now = System.currentTimeMillis()
+        return CanvasAiNoteEntity(
+            id = cardId,
+            documentId = documentId,
+            pageIndex = pageIndex,
+            layerId = layerId,
+            mode = mode,
+            title = title,
+            contentMarkdown = markdownBody,
+            worldX = cardX,
+            worldY = cardY,
+            width = width,
+            height = height,
+            scale = scale,
+            isCollapsed = isCollapsed,
+            anchorWorldX = anchorX,
+            anchorWorldY = anchorY,
+            createdAt = now,
+            updatedAt = now,
+        )
+    }
+
+    private fun CanvasAiNoteEntity.toDomainCard(): PinnedAiNoteCard = PinnedAiNoteCard(
+        cardId = id,
+        layerId = layerId,
+        pageIndex = pageIndex,
+        mode = mode,
+        title = title,
+        markdownBody = contentMarkdown,
+        anchorX = anchorWorldX,
+        anchorY = anchorWorldY,
+        cardX = worldX,
+        cardY = worldY,
+        width = width,
+        height = height,
+        scale = scale,
+        isCollapsed = isCollapsed,
+        sourceRef = SpatialSourceRef.CanvasRegion("cls_pin", anchorWorldX, anchorWorldY, 1.0f),
+    )
+
+    fun jumpToSpatialDeepLink(ref: SpatialSourceRef, viewportWidthPx: Float, viewportHeightPx: Float) {
+        when (ref) {
+            is SpatialSourceRef.CanvasRegion -> {
+                val target = AiDeepLinkNavigator.computeCameraForCanvasDeepLink(ref, viewportWidthPx, viewportHeightPx)
+                _uiState.update { it.copy(viewport = target) }
+            }
+            is SpatialSourceRef.NotebookPage -> selectNotebookPage(ref.pageIndex, viewportWidthPx)
+        }
+    }
+
+    // Extra Layer CRUD
+    fun renameLayer(layerId: String, name: String) { layerManager.renameLayer(layerId, name); syncLayersState() }
+    fun duplicateLayer(layerId: String) { layerManager.duplicateLayer(layerId); syncLayersState() }
+    fun deleteLayer(layerId: String) { if (layerManager.deleteLayer(layerId)) syncLayersState() }
+    fun moveLayer(fromIndex: Int, toIndex: Int) { if (layerManager.reorderLayer(fromIndex, toIndex)) syncLayersState() }
+    fun toggleLayerLock(layerId: String) {
+        val l = layerManager.getLayers().firstOrNull { it.layerId == layerId } ?: return
+        layerManager.setLocked(layerId, !l.locked); syncLayersState()
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        audioEngine.release()
+    }
+
+    fun toggleSettingsDialog() {
+        _uiState.update { it.copy(showSettingsDialog = !it.showSettingsDialog) }
+    }
+
+    fun toggleDiagnosticsDialog() {
+        _uiState.update { it.copy(showDiagnosticsDialog = !it.showDiagnosticsDialog) }
+    }
+
+    fun setShowCreateInEditor(show: Boolean) {
+        _uiState.update { it.copy(showCreateInEditorDialog = show) }
+    }
+
+    fun selectBrush(tool: BrushTool) {
+        focusPenController.setActiveTool(tool)
+        val preset = BrushEngine.defaultPreset(tool)
+        _uiState.update {
+            it.copy(
+                activeBrush = preset,
+                radialMenu = RadialMenuState(isOpen = false),
+            )
+        }
+    }
+
+    fun setBrushWidth(width: Float) {
+        _uiState.update {
+            it.copy(activeBrush = it.activeBrush.copy(baseWidth = width.coerceIn(1f, 64f)))
+        }
+    }
+
+    fun selectColor(hexRgba: String) {
+        _uiState.update { st ->
+            val updatedRecent = (listOf(hexRgba) + st.recentColors.filterNot { it == hexRgba }).take(8)
+            st.copy(activeColorHex = hexRgba, recentColors = updatedRecent)
+        }
+    }
+
+    fun toggleRuler() {
+        _uiState.update { st -> st.copy(ruler = st.ruler.copy(visible = !st.ruler.visible)) }
+    }
+
+    fun setGridType(type: DynamicGridType) {
+        _uiState.update { st -> st.copy(grid = st.grid.copy(type = type)) }
+    }
+
+    fun onStrokeCommitted(rawStroke: VectorStroke) {
+        val docId = _uiState.value.documentId ?: return
+        if (!layerManager.canDrawOnActiveLayer()) return
+        val stroke = rawStroke.copy(audioOffsetMs = audioEngine.currentRecordingOffsetMs())
+
+        if (stroke.tool == BrushTool.ERASER_PARTIAL) {
+            val radius = stroke.baseWidth
+            val hits = strokeRTree.query(stroke.bbox.expandBy(radius))
+            for (hit in hits) {
+                val remaining = hit.payload.points.filter { pt ->
+                    stroke.points.none { ep -> kotlin.math.hypot(pt.x - ep.x, pt.y - ep.y) <= radius }
+                }
+                if (remaining.size < 2) {
+                    strokeRTree.remove(hit.id)
+                    loadedStrokes.remove(hit.id)
+                    viewModelScope.launch(Dispatchers.IO) { db.dao().deleteStroke(hit.id) }
+                } else {
+                    val trimmed = hit.payload.copy(points = remaining, bbox = BoundingBox.fromPoints(remaining))
+                    loadedStrokes[hit.id] = trimmed
+                    strokeRTree.insert(SpatialEntry(hit.id, trimmed.bbox, trimmed))
+                }
+            }
+            bumpRenderRevision()
+            saveActiveDocumentThumbnailAsync()
+            return
+        }
+
+        if (stroke.tool == BrushTool.ERASER_STROKE || stroke.tool == BrushTool.KNEADED_ERASER) {
+            val isScribble = stroke.strokeId.startsWith("scribble_")
+            val hits = strokeRTree.query(stroke.bbox.expandBy(if (isScribble) 4f else stroke.baseWidth))
+            for (hit in hits) {
+                // Fix 4: Scribble-to-Erase deletes ONLY strokes overlapping > 50% with scribble bbox
+                if (isScribble && !ShapeSnapRecognizer.overlapsMoreThanHalf(hit.bounds, stroke.bbox)) {
+                    continue
+                }
+                strokeRTree.remove(hit.id)
+                loadedStrokes.remove(hit.id)
+                viewModelScope.launch(Dispatchers.IO) { db.dao().deleteStroke(hit.id) }
+            }
+            bumpRenderRevision()
+            saveActiveDocumentThumbnailAsync()
+            return
+        }
+
+        strokeRTree.insert(SpatialEntry(stroke.strokeId, stroke.bbox, stroke))
+        loadedStrokes[stroke.strokeId] = stroke
+        undoStack.addLast(UndoableOp.StrokeAdded(stroke))
+        redoStack.clear()
+        bumpRenderRevision()
+        scheduleEqualsAutoDetect()
+
+        viewModelScope.launch(Dispatchers.IO) {
+            db.dao().upsertStroke(
+                StrokeEntity(
+                    strokeId = stroke.strokeId,
+                    documentId = docId,
+                    layerId = stroke.layerId,
+                    pageIndex = stroke.pageIndex,
+                    tool = stroke.tool.name.lowercase(),
+                    color = stroke.color,
+                    baseWidth = stroke.baseWidth,
+                    blendMode = stroke.blendMode.name.lowercase(),
+                    createdAt = stroke.createdAt,
+                    audioOffsetMs = stroke.audioOffsetMs,
+                    minX = stroke.bbox.minX,
+                    minY = stroke.bbox.minY,
+                    maxX = stroke.bbox.maxX,
+                    maxY = stroke.bbox.maxY,
+                    pointsJson = json.encodeToString(stroke.points),
+                    shapeType = stroke.shapeType.name.lowercase(),
+                ),
+            )
+            refreshThumbnailNow(docId)
+        }
+    }
+
+    fun handlePenActions(actions: List<PenAction>) {
+        for (action in actions) {
+            when (action) {
+                is PenAction.OpenRadialMenu -> _uiState.update {
+                    it.copy(radialMenu = RadialMenuState(true, action.anchorX, action.anchorY))
+                }
+                is PenAction.CloseRadialMenu -> _uiState.update {
+                    it.copy(radialMenu = RadialMenuState(false))
+                }
+                is PenAction.SwitchTool -> selectBrush(action.tool)
+                is PenAction.UndoRequested -> undo()
+                is PenAction.RedoRequested -> redo()
+                is PenAction.AdjustSlideParameter -> applyBarrelSlide(action.target, action.deltaNormalized)
+                is PenAction.DiagnosticsUpdated -> _uiState.update { it.copy(diagnostics = action.snapshot) }
+                else -> Unit
+            }
+        }
+    }
+
+    private fun applyBarrelSlide(target: SlideGestureTarget, delta: Float) {
+        when (target) {
+            SlideGestureTarget.BRUSH_WIDTH -> {
+                val nextW = (_uiState.value.activeBrush.baseWidth + delta * 6f).coerceIn(1f, 64f)
+                setBrushWidth(nextW)
+                showTransientHud("Grosime: ${"%.1f".format(nextW)} px")
+            }
+            SlideGestureTarget.OPACITY -> {
+                val nextOp = (_uiState.value.activeBrush.opacity + delta * 0.15f).coerceIn(0.1f, 1f)
+                _uiState.update { st -> st.copy(activeBrush = st.activeBrush.copy(opacity = nextOp)) }
+                showTransientHud("Opacitate: ${(nextOp * 100).toInt()}%")
+            }
+            SlideGestureTarget.ZOOM -> {
+                val nextZ = (_uiState.value.viewport.zoom * (1f + delta * 0.15f)).coerceIn(0.08f, 12f)
+                _uiState.update { st -> st.copy(viewport = st.viewport.copy(zoom = nextZ)) }
+                showTransientHud("Zoom: ${(nextZ * 100).toInt()}%")
+            }
+        }
+    }
+
+    fun undo() {
+        when (val last = undoStack.removeLastOrNull() ?: return) {
+            is UndoableOp.StrokeAdded -> {
+                strokeRTree.remove(last.stroke.strokeId)
+                loadedStrokes.remove(last.stroke.strokeId)
+                redoStack.addLast(last)
+                bumpRenderRevision()
+                viewModelScope.launch(Dispatchers.IO) { db.dao().deleteStroke(last.stroke.strokeId) }
+            }
+            is UndoableOp.LabelDeleted -> {
+                redoStack.addLast(last)
+                _uiState.update { st ->
+                    st.copy(
+                        canvasTextLabels = st.canvasTextLabels + last.label,
+                        renderRevision = st.renderRevision + 1,
+                    )
+                }
+                viewModelScope.launch(Dispatchers.IO) { db.dao().upsertCanvasTextLabel(last.label) }
+            }
+            is UndoableOp.AiCardAdded -> {
+                redoStack.addLast(last)
+                _uiState.update { st ->
+                    st.copy(
+                        pinnedAiCards = st.pinnedAiCards.filterNot { it.cardId == last.card.cardId },
+                        selectedAiCardId = if (st.selectedAiCardId == last.card.cardId) null else st.selectedAiCardId,
+                        selectedAiCardIds = st.selectedAiCardIds - last.card.cardId,
+                        renderRevision = st.renderRevision + 1,
+                    )
+                }
+                viewModelScope.launch(Dispatchers.IO) { db.dao().deleteAiNoteCard(last.card.cardId) }
+            }
+            is UndoableOp.AiCardDeleted -> {
+                val docId = _uiState.value.documentId
+                redoStack.addLast(last)
+                _uiState.update { st ->
+                    st.copy(
+                        pinnedAiCards = st.pinnedAiCards + last.card,
+                        renderRevision = st.renderRevision + 1,
+                    )
+                }
+                if (docId != null) {
+                    viewModelScope.launch(Dispatchers.IO) { db.dao().upsertAiNoteCard(last.card.toEntity(docId)) }
+                }
+            }
+            is UndoableOp.AiCardUpdated -> {
+                val docId = _uiState.value.documentId
+                redoStack.addLast(last)
+                _uiState.update { st ->
+                    st.copy(
+                        pinnedAiCards = st.pinnedAiCards.map { if (it.cardId == last.before.cardId) last.before else it },
+                        renderRevision = st.renderRevision + 1,
+                    )
+                }
+                if (docId != null) {
+                    viewModelScope.launch(Dispatchers.IO) { db.dao().upsertAiNoteCard(last.before.toEntity(docId)) }
+                }
+            }
+        }
+    }
+
+    fun redo() {
+        when (val restoredOp = redoStack.removeLastOrNull() ?: return) {
+            is UndoableOp.StrokeAdded -> {
+                val restored = restoredOp.stroke
+                strokeRTree.insert(SpatialEntry(restored.strokeId, restored.bbox, restored))
+                loadedStrokes[restored.strokeId] = restored
+                undoStack.addLast(restoredOp)
+                bumpRenderRevision()
+                val docId = _uiState.value.documentId ?: return
+                viewModelScope.launch(Dispatchers.IO) {
+                    db.dao().upsertStroke(
+                        StrokeEntity(
+                            strokeId = restored.strokeId,
+                            documentId = docId,
+                            layerId = restored.layerId,
+                            pageIndex = restored.pageIndex,
+                            tool = restored.tool.name.lowercase(),
+                            color = restored.color,
+                            baseWidth = restored.baseWidth,
+                            blendMode = restored.blendMode.name.lowercase(),
+                            createdAt = restored.createdAt,
+                            audioOffsetMs = restored.audioOffsetMs,
+                            minX = restored.bbox.minX,
+                            minY = restored.bbox.minY,
+                            maxX = restored.bbox.maxX,
+                            maxY = restored.bbox.maxY,
+                            pointsJson = json.encodeToString(restored.points),
+                            shapeType = restored.shapeType.name.lowercase(),
+                        ),
+                    )
+                }
+            }
+            is UndoableOp.LabelDeleted -> {
+                undoStack.addLast(restoredOp)
+                _uiState.update { st ->
+                    st.copy(
+                        canvasTextLabels = st.canvasTextLabels.filterNot { it.id == restoredOp.label.id },
+                        selectedMathLabelId = if (st.selectedMathLabelId == restoredOp.label.id) null else st.selectedMathLabelId,
+                        renderRevision = st.renderRevision + 1,
+                    )
+                }
+                viewModelScope.launch(Dispatchers.IO) { db.dao().deleteCanvasTextLabel(restoredOp.label.id) }
+            }
+            is UndoableOp.AiCardAdded -> {
+                val docId = _uiState.value.documentId
+                undoStack.addLast(restoredOp)
+                _uiState.update { st ->
+                    st.copy(
+                        pinnedAiCards = st.pinnedAiCards + restoredOp.card,
+                        renderRevision = st.renderRevision + 1,
+                    )
+                }
+                if (docId != null) {
+                    viewModelScope.launch(Dispatchers.IO) { db.dao().upsertAiNoteCard(restoredOp.card.toEntity(docId)) }
+                }
+            }
+            is UndoableOp.AiCardDeleted -> {
+                undoStack.addLast(restoredOp)
+                _uiState.update { st ->
+                    st.copy(
+                        pinnedAiCards = st.pinnedAiCards.filterNot { it.cardId == restoredOp.card.cardId },
+                        selectedAiCardId = if (st.selectedAiCardId == restoredOp.card.cardId) null else st.selectedAiCardId,
+                        selectedAiCardIds = st.selectedAiCardIds - restoredOp.card.cardId,
+                        renderRevision = st.renderRevision + 1,
+                    )
+                }
+                viewModelScope.launch(Dispatchers.IO) { db.dao().deleteAiNoteCard(restoredOp.card.cardId) }
+            }
+            is UndoableOp.AiCardUpdated -> {
+                val docId = _uiState.value.documentId
+                undoStack.addLast(restoredOp)
+                _uiState.update { st ->
+                    st.copy(
+                        pinnedAiCards = st.pinnedAiCards.map { if (it.cardId == restoredOp.after.cardId) restoredOp.after else it },
+                        renderRevision = st.renderRevision + 1,
+                    )
+                }
+                if (docId != null) {
+                    viewModelScope.launch(Dispatchers.IO) { db.dao().upsertAiNoteCard(restoredOp.after.toEntity(docId)) }
+                }
+            }
+        }
+    }
+
+    // --- Layers ---
+    fun addLayer() { layerManager.addLayer("Layer ${layerManager.getLayers().size + 1}"); syncLayersState() }
+    fun selectLayer(layerId: String) { layerManager.selectLayer(layerId); syncLayersState() }
+    fun toggleLayerVisibility(layerId: String) {
+        val l = layerManager.getLayers().firstOrNull { it.layerId == layerId } ?: return
+        layerManager.setVisibility(layerId, !l.visible); syncLayersState()
+    }
+    fun setLayerOpacity(layerId: String, opacity: Float) { layerManager.setOpacity(layerId, opacity); syncLayersState() }
+    fun setLayerBlendMode(layerId: String, mode: BlendModeType) { layerManager.setBlendMode(layerId, mode); syncLayersState() }
+    fun toggleAlphaLock(layerId: String) {
+        val l = layerManager.getLayers().firstOrNull { it.layerId == layerId } ?: return
+        layerManager.setAlphaLock(layerId, !l.alphaLock); syncLayersState()
+    }
+    fun toggleClippingMask(layerId: String) {
+        val l = layerManager.getLayers().firstOrNull { it.layerId == layerId } ?: return
+        layerManager.setClippingMask(layerId, !l.clippingMask); syncLayersState()
+    }
+    fun toggleReferenceLayer(layerId: String) {
+        val currentRef = layerManager.getReferenceLayer()?.layerId
+        layerManager.setReferenceLayer(if (currentRef == layerId) null else layerId); syncLayersState()
+    }
+    fun mergeLayerDown(layerId: String) {
+        val docId = _uiState.value.documentId ?: return
+        val merged = layerManager.mergeDown(layerId) ?: return
+        val (srcId, dstId) = merged
+        viewModelScope.launch(Dispatchers.IO) { db.dao().reassignLayerStrokes(docId, srcId, dstId) }
+        syncLayersState()
+    }
+
+    // --- Notebook Pages & Margin Expansion ---
+    fun appendNotebookPage(template: PageTemplate) {
+        val page = pageManager.appendPage(template = template)
+        persistPagesAndSync(page.pageIndex)
+    }
+
+    fun selectNotebookPage(pageIndex: Int, viewportWidthPx: Float) {
+        val pages = pageManager.getPages()
+        if (pageIndex !in pages.indices) return
+        var yOffset = 40f
+        for (i in 0 until pageIndex) {
+            yOffset += pages[i].heightPt + 48f
+        }
+        val zoom = _uiState.value.viewport.zoom
+        _uiState.update {
+            it.copy(
+                activePageIndex = pageIndex,
+                viewport = CameraViewport(offsetX = viewportWidthPx * 0.5f, offsetY = 48f - yOffset * zoom, zoom = zoom),
+            )
+        }
+    }
+
+    fun setNotebookPageTemplate(pageIndex: Int, template: PageTemplate) {
+        pageManager.setTemplate(pageIndex, template)
+        persistPagesAndSync(pageIndex)
+    }
+
+    fun deleteNotebookPage(pageIndex: Int) {
+        if (pageManager.removePage(pageIndex)) {
+            persistPagesAndSync(0)
+        }
+    }
+
+    fun setMarginExpansion(leftRatio: Float, rightRatio: Float) {
+        val idx = _uiState.value.activePageIndex
+        pageManager.setMarginExpansion(idx, leftRatio = leftRatio, rightRatio = rightRatio)
+        persistPagesAndSync(idx)
+    }
+
+    private fun persistPagesAndSync(activeIdx: Int) {
+        val pages = pageManager.getPages()
+        _uiState.update { it.copy(pages = pages, activePageIndex = activeIdx.coerceIn(0, (pages.size - 1).coerceAtLeast(0)), renderRevision = it.renderRevision + 1) }
+        val docId = _uiState.value.documentId ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            db.dao().clearPages(docId)
+            db.dao().upsertPages(
+                pages.map { p ->
+                    PageEntity(
+                        id = p.id,
+                        documentId = docId,
+                        pageIndex = p.pageIndex,
+                        widthPt = p.widthPt,
+                        heightPt = p.heightPt,
+                        template = p.template.name.lowercase(),
+                        marginLeftRatio = p.marginLeftRatio,
+                        marginRightRatio = p.marginRightRatio,
+                        sourceAssetId = p.sourceAssetId,
+                        sourcePageNumber = p.sourcePageNumber,
+                    )
+                },
+            )
+        }
+    }
+
+    // --- Endless Canvas Scenes ---
+    fun saveCurrentViewportAsScene(viewportWidthPx: Float, viewportHeightPx: Float) {
+        val docId = _uiState.value.documentId ?: return
+        val bounds = _uiState.value.viewport.visibleWorldBounds(viewportWidthPx, viewportHeightPx)
+        val scene = sceneNavigator.addScene("Scena ${sceneNavigator.getScenes().size + 1}", bounds)
+        _uiState.update { it.copy(scenes = sceneNavigator.getScenes()) }
+        viewModelScope.launch(Dispatchers.IO) {
+            db.dao().upsertScene(
+                SceneEntity(scene.id, docId, scene.name, scene.sortOrder, scene.x, scene.y, scene.width, scene.height),
+            )
+        }
+    }
+
+    fun nextPresentationScene(viewportWidthPx: Float, viewportHeightPx: Float) {
+        val next = sceneNavigator.nextScene() ?: return
+        val target = sceneNavigator.computeViewportForScene(next, viewportWidthPx, viewportHeightPx)
+        _uiState.update { it.copy(viewport = target) }
+    }
+
+    private fun syncLayersState() {
+        _uiState.update {
+            it.copy(
+                layers = layerManager.getLayers(),
+                activeLayerId = layerManager.getActiveLayer().layerId,
+                renderRevision = it.renderRevision + 1,
+            )
+        }
+        val docId = _uiState.value.documentId ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            db.dao().clearLayers(docId)
+            db.dao().upsertLayers(
+                layerManager.getLayers().map { l ->
+                    LayerEntity(
+                        l.layerId, docId, l.name, l.kind.name.lowercase(), l.order,
+                        l.visible, l.locked, l.opacity, l.blendMode.name.lowercase(),
+                        l.alphaLock, l.clippingMask, l.isReferenceLayer,
+                    )
+                },
+            )
+        }
+    }
+
+    private fun saveActiveDocumentThumbnailAsync() {
+        val docId = _uiState.value.documentId ?: return
+        viewModelScope.launch(Dispatchers.IO) { refreshThumbnailNow(docId) }
+    }
+
+    private suspend fun refreshThumbnailNow(docId: String) {
+        val st = _uiState.value
+        val path = ThumbnailGenerator.generateAndSave(
+            context = getApplication(),
+            documentId = docId,
+            mode = st.mode,
+            coverColorHex = st.coverColorHex,
+            strokes = loadedStrokes.values.toList(),
+        )
+        db.dao().updateThumbnail(docId, path, System.currentTimeMillis())
+    }
+
+    private fun bumpRenderRevision() {
+        _uiState.update {
+            it.copy(
+                contentBounds = strokeRTree.contentBounds(),
+                renderRevision = it.renderRevision + 1,
+            )
+        }
+    }
+}

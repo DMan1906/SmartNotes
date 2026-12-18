@@ -1,0 +1,39 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+
+# Build outputs
+dist/
+build/
+.next/
+out/
+*.tsbuildinfo
+release-artifacts/
+
+# Android / Gradle
+apps/android-tablet/.gradle/
+apps/android-tablet/.kotlin/
+apps/android-tablet/local.properties
+apps/android-tablet/app/build/
+apps/android-tablet/core-engine/build/
+*.apk
+*.aab
+*.jks
+*.keystore
+
+# Local secrets & storage
+.env
+.env.local
+.local-blobs/
+
+# OS & Editors
+.DS_Store
+.idea/
+.vscode/
+*.log
