@@ -70,6 +70,7 @@ fun LayersPanel(
     onToggleClippingMask: (String) -> Unit,
     onToggleReference: (String) -> Unit,
     onMergeDown: (String) -> Unit,
+    onLayerHsbChange: (layerId: String, hueDeg: Float, sat: Float, bright: Float) -> Unit = { _, _, _, _ -> },
     onClose: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -190,7 +191,7 @@ fun LayersPanel(
                             FilterChip(
                                 selected = layer.blendMode != BlendModeType.NORMAL,
                                 onClick = { onBlendModeCycle(layer.layerId, nextBlend) },
-                                label = { Text(layer.blendMode.name.take(4), fontSize = 10.sp) },
+                                label = { Text(layer.blendMode.labelRo, fontSize = 10.sp) },
                             )
                             FilterChip(
                                 selected = layer.alphaLock,
@@ -206,6 +207,26 @@ fun LayersPanel(
                                 selected = layer.isReferenceLayer,
                                 onClick = { onToggleReference(layer.layerId) },
                                 label = { Text("Ref", fontSize = 10.sp) },
+                            )
+                        }
+
+                        if (selected) {
+                            Text(
+                                "HSB: H=${layer.hueShiftDeg.toInt()}° • S=${(layer.saturationScale * 100).toInt()}% • B=${(layer.brightnessShift * 100).toInt()}%",
+                                color = Color(0xFF94A3B8),
+                                fontSize = 9.sp,
+                            )
+                            Slider(
+                                value = layer.hueShiftDeg,
+                                onValueChange = { onLayerHsbChange(layer.layerId, it, layer.saturationScale, layer.brightnessShift) },
+                                valueRange = -180f..180f,
+                                modifier = Modifier.height(22.dp),
+                            )
+                            Slider(
+                                value = layer.saturationScale,
+                                onValueChange = { onLayerHsbChange(layer.layerId, layer.hueShiftDeg, it, layer.brightnessShift) },
+                                valueRange = 0f..2f,
+                                modifier = Modifier.height(22.dp),
                             )
                         }
 

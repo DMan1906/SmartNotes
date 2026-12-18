@@ -45,6 +45,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.smartnotes.engine.brush.BrushPreset
+import com.smartnotes.engine.color.ColorHarmonyMode
 import com.smartnotes.engine.color.ColorMath
 import com.smartnotes.engine.color.HsbColor
 import com.smartnotes.engine.model.BrushTool
@@ -247,6 +248,8 @@ fun EnhancedColorPickerPanel(
     var sat by remember(activeColorHex) { mutableFloatStateOf(initial.saturation) }
     var bri by remember(activeColorHex) { mutableFloatStateOf(initial.brightness) }
     var hexInput by remember(activeColorHex) { mutableStateOf(activeColorHex) }
+    var harmonyMode by remember { mutableStateOf(ColorHarmonyMode.COMPLEMENTARY) }
+    val harmonyColors = remember(activeColorHex, harmonyMode) { ColorMath.computeHarmony(activeColorHex, harmonyMode) }
 
     Surface(
         modifier = modifier
@@ -376,6 +379,33 @@ fun EnhancedColorPickerPanel(
                             .clip(CircleShape)
                             .background(Color(ColorMath.hexToArgbInt(hex)))
                             .border(1.dp, Color.White.copy(alpha = 0.45f), CircleShape)
+                            .clickable { onColorSelected(hex) },
+                    )
+                }
+            }
+
+            // Color Harmony Pro (Complementary, Analogous, Triadic, Split-Complementary)
+            Text("Color Harmony", color = ElectricViolet, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                ColorHarmonyMode.entries.forEach { hm ->
+                    FilterChip(
+                        selected = harmonyMode == hm,
+                        onClick = { harmonyMode = hm },
+                        label = { Text(hm.labelRo, fontSize = 9.sp) },
+                    )
+                }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                harmonyColors.forEach { hex ->
+                    Box(
+                        modifier = Modifier
+                            .size(26.dp)
+                            .clip(CircleShape)
+                            .background(Color(ColorMath.hexToArgbInt(hex)))
+                            .border(1.2.dp, Color.White.copy(alpha = 0.65f), CircleShape)
                             .clickable { onColorSelected(hex) },
                     )
                 }

@@ -18,6 +18,13 @@ data class CustomColorPalette(
     val hexColors: List<String>,
 )
 
+enum class ColorHarmonyMode(val labelRo: String) {
+    COMPLEMENTARY("Complementare"),
+    ANALOGOUS("Analoge"),
+    TRIADIC("Triadice"),
+    SPLIT_COMPLEMENTARY("Split-Compl."),
+}
+
 /**
  * Color Picker model supporting Color Wheel / HSB sliders, HEX parsing/formatting,
  * recent colors history, custom saved palettes, and Eyedropper selection.
@@ -79,6 +86,19 @@ object ColorMath {
         val b = clean.substring(4, 6).toInt(16)
         val a = if (clean.length == 8) clean.substring(6, 8).toInt(16) else 255
         return (a shl 24) or (r shl 16) or (g shl 8) or b
+    }
+
+    fun computeHarmony(hex: String, mode: ColorHarmonyMode): List<String> {
+        val base = runCatching { hexToHsb(hex) }.getOrDefault(HsbColor(260f, 0.7f, 0.95f))
+        val offsets = when (mode) {
+            ColorHarmonyMode.COMPLEMENTARY -> listOf(0f, 180f)
+            ColorHarmonyMode.ANALOGOUS -> listOf(-30f, 0f, 30f)
+            ColorHarmonyMode.TRIADIC -> listOf(0f, 120f, 240f)
+            ColorHarmonyMode.SPLIT_COMPLEMENTARY -> listOf(0f, 150f, 210f)
+        }
+        return offsets.map { d ->
+            hsbToHexRgba(base.copy(hue = (base.hue + d + 360f) % 360f))
+        }
     }
 
     val DEFAULT_PALETTES = listOf(

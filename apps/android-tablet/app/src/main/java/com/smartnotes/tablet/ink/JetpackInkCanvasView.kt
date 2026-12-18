@@ -23,6 +23,8 @@ import android.widget.FrameLayout
 import com.smartnotes.engine.ai.PinnedAiNoteCard
 import com.smartnotes.engine.brush.BrushEngine
 import com.smartnotes.engine.brush.BrushPreset
+import com.smartnotes.engine.brush.ProBrushEngine
+import com.smartnotes.engine.brush.ToolConfig
 import com.smartnotes.engine.color.ColorMath
 import com.smartnotes.engine.grid.DynamicGridEngine
 import com.smartnotes.engine.grid.GridConfig
@@ -35,6 +37,7 @@ import com.smartnotes.engine.model.DocumentMode
 import com.smartnotes.engine.model.LayerKind
 import com.smartnotes.engine.model.PageTemplate
 import com.smartnotes.engine.model.ShapeType
+import com.smartnotes.engine.model.StrokeBrushParams
 import com.smartnotes.engine.model.StrokePoint
 import com.smartnotes.engine.model.VectorStroke
 import com.smartnotes.engine.notebook.NotebookPage
@@ -54,8 +57,12 @@ import com.smartnotes.engine.stylus.FocusPenInputController
 import com.smartnotes.engine.stylus.HapticCue
 import com.smartnotes.engine.stylus.HoverCursorState
 import com.smartnotes.engine.stylus.PenAction
+import com.smartnotes.engine.tools.CadSnapEngine
+import com.smartnotes.engine.tools.PrecisionGuidesState
 import com.smartnotes.engine.tools.RulerAndProtractor
 import com.smartnotes.engine.tools.RulerState
+import com.smartnotes.engine.tools.SymmetryConfig
+import com.smartnotes.engine.tools.SymmetryMode
 import com.smartnotes.tablet.data.local.CanvasTextLabelEntity
 import com.smartnotes.tablet.pdf.AndroidPdfiumRenderer
 import java.io.File
@@ -102,6 +109,10 @@ class JetpackInkCanvasView(
     private val onAiCardTransformed: (PinnedAiNoteCard) -> Unit = {},
     private val onAiCardTransformFinished: (PinnedAiNoteCard, PinnedAiNoteCard) -> Unit = { _, _ -> },
     private val onAiCardDeletedByEraser: (String) -> Unit = {},
+    private val onCanvasDrawTouchStart: () -> Unit = {},
+    private val onCanvasDrawTouchEnd: () -> Unit = {},
+    private val onFloodFillTapped: (Float, Float) -> Unit = { _, _ -> },
+    private val onLiquifyDrag: (Float, Float, Float, Float) -> Unit = { _, _, _, _ -> },
     private val onPerfMetrics: (CanvasPerfMetrics) -> Unit = {},
 ) : FrameLayout(context) {
 
@@ -206,12 +217,25 @@ class JetpackInkCanvasView(
         }
 
     var activeBrushPreset: BrushPreset = BrushEngine.defaultPreset(BrushTool.TECHNICAL_PEN)
+    var activeToolConfig: ToolConfig = ProBrushEngine.defaultToolConfig(BrushTool.TECHNICAL_PEN)
     var activeColorHex: String = "#F8FAFCFF"
     var activeLayerId: String = "lyr_main"
     var eyedropperActive: Boolean = false
     var highlighterAutoStraight: Boolean = false
     var shapeSnapEnabled: Boolean = true
     var scribbleToEraseEnabled: Boolean = false // Fix 4: OFF by default!
+    var symmetryConfig: SymmetryConfig = SymmetryConfig()
+        set(value) {
+            field = value
+            renderView.symmetryConfig = value
+            renderView.invalidate()
+        }
+    var precisionGuides: PrecisionGuidesState = PrecisionGuidesState()
+        set(value) {
+            field = value
+            renderView.precisionGuides = value
+            renderView.invalidate()
+        }
     var showPerfHud: Boolean = false
         set(value) {
             field = value
@@ -669,6 +693,17 @@ class JetpackInkCanvasView(
     private fun onDrawStart(
         pointerId: Int, screenX: Float, screenY: Float, pressure: Float, tilt: Float, rot: Float, timestampMs: Long,
     ) {
+        // Auto-hide any open popovers / drawers & trigger auto-minimise dock immediately when stylus touches canvas
+        onCanvasDrawTouchStart()
+
+        // ColorDrop / Flood Fill tool triggers immediately on tap
+        if (activeBrushPreset.tool == BrushTool.FLOOD_FILL) {
+            val (wx, wy) = viewportController.screenToWorld(screenX, screenY)
+            onFloodFillTapped(wx, wy)
+            touchMode = TouchMode.NONE
+            return
+        }
+
         // Bug 3: Strict NOTEBOOK page boundary check on ACTION_DOWN (SKETCH & DRAWING remain endless)
         var pageIdx: Int? = null
         var pageBounds: BoundingBox? = null
@@ -734,6 +769,12 @@ class JetpackInkCanvasView(
         }
 
         appendWorldSample(screenX, screenY, pressure, tilt, rot, timestampMs)
+        if (activeBrushPreset.tool == BrushTool.LIQUIFY_TOOL && activeRawPoints.size >= 2) {
+            val p0 = activeRawPoints[activeRawPoints.size - 2]
+            val p1 = activeRawPoints.last()
+            onLiquifyDrag(p1.x, p1.y, p1.x - p0.x, p1.y - p0.y)
+            return
+        }
         predictedWorldPoint = if (predictedX != null && predictedY != null) {
             val (pwx, pwy) = viewportController.screenToWorld(predictedX, predictedY)
             clampIfNotebook(pwx, pwy)
@@ -787,6 +828,7 @@ class JetpackInkCanvasView(
 
         commitActiveVectorStroke()
         touchMode = TouchMode.NONE
+        onCanvasDrawTouchEnd()
     }
 
     private fun triggerLiveShapeSnap() {
@@ -1000,13 +1042,30 @@ class JetpackInkCanvasView(
     private fun appendWorldSample(
         screenX: Float, screenY: Float, pressure: Float, tilt: Float, rot: Float, timestampMs: Long,
     ) {
-        val (rawWx, rawWy) = if (rulerState.visible && activeRawPoints.isNotEmpty()) {
+        var (rawWx, rawWy) = if (rulerState.visible && activeRawPoints.isNotEmpty()) {
             val start = activeRawPoints.first()
             val (sx0, sy0) = viewportController.worldToScreen(start.x, start.y)
             val proj = RulerAndProtractor.projectStrokePoint(sx0, sy0, screenX, screenY, rulerState)
             viewportController.screenToWorld(proj.projectedX, proj.projectedY)
         } else {
             viewportController.screenToWorld(screenX, screenY)
+        }
+        // CAD-Lite Snap & Compass Arc projection (Sketch & Drawing modes)
+        if (documentMode != DocumentMode.NOTEBOOK &&
+            (precisionGuides.compassVisible || precisionGuides.orthoLockEnabled ||
+                precisionGuides.isometric30LockEnabled || precisionGuides.gridSnapEnabled ||
+                precisionGuides.vertexSnapEnabled)
+        ) {
+            val startPt = activeRawPoints.firstOrNull()
+            val snapped = CadSnapEngine.snapWorldPoint(
+                wx = rawWx,
+                wy = rawWy,
+                strokeStartX = startPt?.x,
+                strokeStartY = startPt?.y,
+                guides = precisionGuides,
+            )
+            rawWx = snapped.first
+            rawWy = snapped.second
         }
         val (wx, wy) = clampIfNotebook(rawWx, rawWy)
         activeRawPoints += StrokePoint(wx, wy, pressure, tilt, rot, (timestampMs - activeStrokeStartMs).coerceAtLeast(0L))
@@ -1017,6 +1076,7 @@ class JetpackInkCanvasView(
         renderView.activeWetPoints = snapped?.snappedPoints ?: activeRawPoints.toList()
         renderView.activeWetPredicted = if (snapped != null) null else predictedWorldPoint
         renderView.activeWetBrush = activeBrushPreset
+        renderView.activeWetBrushParams = activeToolConfig.params
         renderView.activeWetColor = activeSmudgeColorHex
             ?: if (activeBrushPreset.tool == BrushTool.CONSTRUCTION_LINE) "#38BDF8CC" else activeColorHex
         renderView.activeWetShapeType = snapped?.kind?.toShapeType() ?: ShapeType.FREEHAND
@@ -1131,7 +1191,14 @@ class JetpackInkCanvasView(
             }
         }
 
-        if (snapped == null && activeBrushPreset.tool == BrushTool.HIGHLIGHTER && highlighterAutoStraight && finalPoints.size >= 2) {
+        if (activeBrushPreset.tool == BrushTool.LIQUIFY_TOOL || activeBrushPreset.tool == BrushTool.FLOOD_FILL) {
+            cancelActiveStroke()
+            return
+        }
+
+        if (snapped == null && activeBrushPreset.tool == BrushTool.HIGHLIGHTER &&
+            (highlighterAutoStraight || activeToolConfig.params.autoStraighten) && finalPoints.size >= 2
+        ) {
             val first = finalPoints.first()
             val last = finalPoints.last()
             finalPoints = listOf(first, last.copy(y = first.y))
@@ -1153,13 +1220,14 @@ class JetpackInkCanvasView(
             layerId = activeLayerId,
             tool = activeBrushPreset.tool,
             color = strokeColor,
-            baseWidth = activeBrushPreset.baseWidth,
-            blendMode = activeBrushPreset.blendMode,
+            baseWidth = activeToolConfig.thickness,
+            blendMode = activeToolConfig.blendMode,
             createdAt = activeStrokeStartMs,
             bbox = BoundingBox.fromPoints(finalPoints),
             points = finalPoints,
             pageIndex = activeStrokePageIndex,
             shapeType = shapeType,
+            brushParams = activeToolConfig.params,
         )
         cancelActiveStroke()
         onStrokeCommitted(stroke)
@@ -1222,25 +1290,25 @@ private class UnifiedCanvasRenderView(
     context: Context,
     private val onPerfMetrics: (CanvasPerfMetrics) -> Unit,
 ) : View(context) {
-    // Fix 1: Compiled ONCE outside onDraw!
+    // Fix 1 + Pro Studio: Compiled ONCE outside onDraw!
     private val gpuGridShader = EndlessGridShaderRenderer()
-    private val cachedStrokePaths = HashMap<String, Path>(256)
+    private val proRenderer = ProStrokeRenderer()
     private val reusableRect = RectF()
-    private val reusableWetPath = Path()
+    private val layerSavePaint = Paint()
+    private val guideOverlayPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = 0x9938BDF8.toInt()
+        strokeWidth = 1.6f
+        pathEffect = DashPathEffect(floatArrayOf(10f, 8f), 0f)
+    }
+    private val symmetryGuidePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = 0xAA8B5CF6.toInt()
+        strokeWidth = 1.8f
+        pathEffect = DashPathEffect(floatArrayOf(12f, 8f), 0f)
+    }
 
     // Pre-allocated Paints (ZERO allocations inside onDraw!)
-    private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeCap = Paint.Cap.ROUND
-        strokeJoin = Paint.Join.ROUND
-    }
-    // Fix 3: Sharp Miter polygon paint (NEVER Join.ROUND!)
-    private val polygonPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeJoin = Paint.Join.MITER
-        strokeMiter = 10f
-        strokeCap = Paint.Cap.SQUARE
-    }
     private val gridPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val pageFillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val pageMarginPaint = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -1294,13 +1362,6 @@ private class UnifiedCanvasRenderView(
         strokeWidth = 3f
     }
 
-    // Pre-allocated effects (NEVER allocated inside onDraw!)
-    private val constructionDashEffect = DashPathEffect(floatArrayOf(10f, 7f), 0f)
-    private val softBlurFilter = BlurMaskFilter(7f, BlurMaskFilter.Blur.NORMAL)
-    private val multiplyXfer = PorterDuffXfermode(PorterDuff.Mode.MULTIPLY)
-    private val screenXfer = PorterDuffXfermode(PorterDuff.Mode.SCREEN)
-    private val overlayXfer = PorterDuffXfermode(PorterDuff.Mode.OVERLAY)
-
     var viewport: CameraViewport = CameraViewport()
     var rotationDegrees: Float = 0f
     var documentMode: DocumentMode = DocumentMode.SKETCH
@@ -1309,6 +1370,8 @@ private class UnifiedCanvasRenderView(
     var rTree: SpatialRTree<VectorStroke>? = null
     var gridConfig: GridConfig = GridConfig()
     var rulerState: RulerState = RulerState()
+    var symmetryConfig: SymmetryConfig = SymmetryConfig()
+    var precisionGuides: PrecisionGuidesState = PrecisionGuidesState()
     var hoverCursor: HoverCursorState = HoverCursorState()
     var isDarkMode: Boolean = true
     var trackPerfHud: Boolean = false
@@ -1317,6 +1380,7 @@ private class UnifiedCanvasRenderView(
     var activeWetPredicted: Pair<Float, Float>? = null
     var activeWetPageIndex: Int? = null
     var activeWetBrush: BrushPreset = BrushEngine.defaultPreset(BrushTool.TECHNICAL_PEN)
+    var activeWetBrushParams: StrokeBrushParams = ProBrushEngine.defaultToolConfig(BrushTool.TECHNICAL_PEN).params
     var activeWetColor: String = "#F8FAFCFF"
     var activeWetShapeType: ShapeType = ShapeType.FREEHAND
     var selectedStrokeIds: Set<String> = emptySet()
@@ -1332,7 +1396,7 @@ private class UnifiedCanvasRenderView(
     private var lastPerfEmitMs: Long = 0L
 
     fun clearPathCache() {
-        cachedStrokePaths.clear()
+        proRenderer.clearCache()
     }
 
     fun loadPdfFirstPage(filePath: String?) {
@@ -1489,6 +1553,9 @@ private class UnifiedCanvasRenderView(
             if (aiLayerVisible && pinnedAiCards.isNotEmpty()) {
                 drawCalls += drawPinnedAiCards(canvas, pinnedAiCards, safeZoom)
             }
+
+            // Pro Studio Guides: Symmetry Axes, Compass Arc, Protractor, French Curve
+            drawCalls += drawProStudioGuidesWorld(canvas, visibleWorld, safeZoom)
         }
 
         // Semantic Lasso selection boxes
@@ -1675,23 +1742,76 @@ private class UnifiedCanvasRenderView(
         return calls
     }
 
-    private fun drawLiveWetInk(canvas: Canvas, safeZoom: Float): Int {
-        if (activeWetShapeType != ShapeType.FREEHAND) {
-            val isPoly = activeWetShapeType in setOf(ShapeType.TRIANGLE, ShapeType.RECTANGLE, ShapeType.SQUARE, ShapeType.POLYGON)
-            val paint = if (isPoly) polygonPaint else strokePaint
-            paint.color = ColorMath.hexToArgbInt(activeWetColor)
-            paint.alpha = (activeWetBrush.opacity * 255).toInt().coerceIn(30, 255)
-            paint.strokeWidth = activeWetBrush.baseWidth.coerceAtLeast(1.5f)
-            paint.maskFilter = null
-            paint.pathEffect = null
-            reusableWetPath.reset()
-            reusableWetPath.moveTo(activeWetPoints[0].x, activeWetPoints[0].y)
-            for (i in 1 until activeWetPoints.size) reusableWetPath.lineTo(activeWetPoints[i].x, activeWetPoints[i].y)
-            if (isPoly) reusableWetPath.close()
-            canvas.drawPath(reusableWetPath, paint)
-            return 1
+    private fun drawLiveWetInk(canvas: Canvas, safeZoom: Float): Int =
+        proRenderer.renderStroke(
+            canvas = canvas,
+            strokeId = null,
+            points = activeWetPoints,
+            predicted = activeWetPredicted,
+            tool = activeWetBrush.tool,
+            colorHex = activeWetColor,
+            baseWidth = activeWetBrush.baseWidth,
+            rawParams = activeWetBrushParams,
+            shapeType = activeWetShapeType,
+            safeZoom = safeZoom,
+            measurementUnit = precisionGuides.measurementUnit,
+            scaleFactor = precisionGuides.scaleFactor,
+        )
+
+    private fun drawProStudioGuidesWorld(canvas: Canvas, visibleWorld: BoundingBox, safeZoom: Float): Int {
+        var calls = 0
+        val invZ = 1f / safeZoom.coerceAtLeast(0.15f)
+        if (symmetryConfig.mode != SymmetryMode.OFF) {
+            symmetryGuidePaint.strokeWidth = 1.8f * invZ
+            val cx = symmetryConfig.centerX
+            val cy = symmetryConfig.centerY
+            val extent = maxOf(visibleWorld.width, visibleWorld.height) * 1.2f
+            when (symmetryConfig.mode) {
+                SymmetryMode.VERTICAL -> {
+                    canvas.drawLine(cx, cy - extent, cx, cy + extent, symmetryGuidePaint); calls++
+                }
+                SymmetryMode.HORIZONTAL -> {
+                    canvas.drawLine(cx - extent, cy, cx + extent, cy, symmetryGuidePaint); calls++
+                }
+                SymmetryMode.QUADRANT_4X -> {
+                    canvas.drawLine(cx, cy - extent, cx, cy + extent, symmetryGuidePaint)
+                    canvas.drawLine(cx - extent, cy, cx + extent, cy, symmetryGuidePaint)
+                    calls += 2
+                }
+                SymmetryMode.RADIAL, SymmetryMode.MANDALA_KALEIDOSCOPE -> {
+                    val axes = symmetryConfig.radialAxes.coerceIn(3, 16)
+                    for (k in 0 until axes) {
+                        val ang = (2.0 * kotlin.math.PI * k / axes).toFloat()
+                        canvas.drawLine(
+                            cx - cos(ang) * extent, cy - sin(ang) * extent,
+                            cx + cos(ang) * extent, cy + sin(ang) * extent,
+                            symmetryGuidePaint,
+                        )
+                        calls++
+                    }
+                }
+                SymmetryMode.OFF -> Unit
+            }
         }
-        return drawVariableStroke(canvas, null, activeWetPoints, activeWetPredicted, activeWetBrush, activeWetColor, ShapeType.FREEHAND, safeZoom)
+        if (precisionGuides.compassVisible) {
+            guideOverlayPaint.strokeWidth = 1.8f * invZ
+            val r = precisionGuides.compassRadiusWorld.coerceAtLeast(16f)
+            canvas.drawCircle(precisionGuides.compassCenterX, precisionGuides.compassCenterY, r, guideOverlayPaint)
+            canvas.drawLine(
+                precisionGuides.compassCenterX, precisionGuides.compassCenterY,
+                precisionGuides.compassCenterX + r, precisionGuides.compassCenterY,
+                guideOverlayPaint,
+            )
+            calls += 2
+        }
+        if (precisionGuides.protractorVisible) {
+            guideOverlayPaint.strokeWidth = 1.6f * invZ
+            val r = 160f * invZ
+            reusableRect.set(-r, -r, r, r)
+            canvas.drawArc(reusableRect, 180f, 180f, false, guideOverlayPaint)
+            calls++
+        }
+        return calls
     }
 
     private fun drawPageTemplate(canvas: Canvas, rect: RectF, template: PageTemplate, safeZoom: Float): Int {
@@ -1757,155 +1877,42 @@ private class UnifiedCanvasRenderView(
 
     private fun drawLayerStrokes(canvas: Canvas, layer: CanvasLayer, strokes: List<VectorStroke>, safeZoom: Float): Int {
         var calls = 0
-        val needsLayerSave = layer.opacity < 0.99f || layer.blendMode != BlendModeType.NORMAL
-        val saveCount = if (needsLayerSave) canvas.saveLayerAlpha(null, (layer.opacity * 255).toInt().coerceIn(0, 255)) else -1
-        val xfer = when (layer.blendMode) {
-            BlendModeType.NORMAL -> null
-            BlendModeType.MULTIPLY -> multiplyXfer
-            BlendModeType.SCREEN -> screenXfer
-            BlendModeType.OVERLAY -> overlayXfer
+        val colorFilter = ProStrokeRenderer.buildLayerColorMatrixFilter(
+            layer.hueShiftDeg, layer.saturationScale, layer.brightnessShift,
+        )
+        val needsLayerSave = layer.opacity < 0.99f || layer.blendMode != BlendModeType.NORMAL || colorFilter != null
+        val saveCount = if (needsLayerSave) {
+            layerSavePaint.alpha = (layer.opacity * 255).toInt().coerceIn(0, 255)
+            layerSavePaint.blendMode = ProStrokeRenderer.toAndroidBlendMode(layer.blendMode)
+            layerSavePaint.colorFilter = colorFilter
+            canvas.saveLayer(null, layerSavePaint)
+        } else {
+            -1
         }
-        strokePaint.xfermode = xfer
-        polygonPaint.xfermode = xfer
 
         for (stroke in strokes) {
             if (stroke.points.isEmpty()) continue
-            val preset = BrushEngine.defaultPreset(stroke.tool).copy(baseWidth = stroke.baseWidth)
-            calls += drawVariableStroke(canvas, stroke.strokeId, stroke.points, null, preset, stroke.color, stroke.shapeType, safeZoom)
+            calls += proRenderer.renderStroke(
+                canvas = canvas,
+                strokeId = stroke.strokeId,
+                points = stroke.points,
+                predicted = null,
+                tool = stroke.tool,
+                colorHex = stroke.color,
+                baseWidth = stroke.baseWidth,
+                rawParams = stroke.brushParams,
+                shapeType = stroke.shapeType,
+                safeZoom = safeZoom,
+                layerBlendMode = if (needsLayerSave) BlendModeType.NORMAL else layer.blendMode,
+                measurementUnit = precisionGuides.measurementUnit,
+                scaleFactor = precisionGuides.scaleFactor,
+            )
         }
-        strokePaint.xfermode = null
-        polygonPaint.xfermode = null
-        if (saveCount >= 0) canvas.restoreToCount(saveCount)
+        if (saveCount >= 0) {
+            layerSavePaint.colorFilter = null
+            canvas.restoreToCount(saveCount)
+        }
         return calls
-    }
-
-    private fun drawVariableStroke(
-        canvas: Canvas,
-        strokeId: String?,
-        points: List<StrokePoint>,
-        predicted: Pair<Float, Float>?,
-        preset: BrushPreset,
-        colorHex: String,
-        shapeType: ShapeType,
-        safeZoom: Float,
-    ): Int {
-        // Fix 3: Sharp Miter polygon rendering (TRIANGLE, RECTANGLE, SQUARE, POLYGON) — NEVER quadTo, NEVER Join.ROUND!
-        val isSharpPolygon = shapeType in setOf(ShapeType.TRIANGLE, ShapeType.RECTANGLE, ShapeType.SQUARE, ShapeType.POLYGON)
-        if (isSharpPolygon && points.size >= 3) {
-            polygonPaint.color = ColorMath.hexToArgbInt(colorHex)
-            polygonPaint.alpha = (preset.opacity * 255).toInt().coerceIn(20, 255)
-            polygonPaint.strokeWidth = preset.baseWidth.coerceAtLeast(1.2f)
-            polygonPaint.pathEffect = null
-            val path = if (strokeId != null) {
-                cachedStrokePaths.getOrPut(strokeId) {
-                    Path().apply {
-                        moveTo(points[0].x, points[0].y)
-                        for (i in 1 until points.size) lineTo(points[i].x, points[i].y)
-                        close()
-                    }
-                }
-            } else {
-                reusableWetPath.apply {
-                    reset()
-                    moveTo(points[0].x, points[0].y)
-                    for (i in 1 until points.size) lineTo(points[i].x, points[i].y)
-                    close()
-                }
-            }
-            canvas.drawPath(path, polygonPaint)
-            return 1
-        }
-
-        strokePaint.color = ColorMath.hexToArgbInt(colorHex)
-        // Fix 1: Disable DashPathEffect at low zoom (< 0.3f) so Skia doesn't stall on millions of micro-dashes!
-        val isDashed = (preset.tool == BrushTool.DASHED_PEN || preset.tool == BrushTool.CONSTRUCTION_LINE) && safeZoom >= 0.30f
-        strokePaint.pathEffect = if (isDashed) constructionDashEffect else null
-        strokePaint.maskFilter = when (preset.tool) {
-            BrushTool.WATERCOLOR_BRUSH, BrushTool.AIRBRUSH, BrushTool.SMUDGE_BLEND -> softBlurFilter
-            else -> null
-        }
-
-        // Highlighter / Alcohol Marker enforce Multiply blend so black ink beneath remains readable
-        val prevXfer = strokePaint.xfermode
-        if (preset.tool == BrushTool.HIGHLIGHTER || preset.tool == BrushTool.ALCOHOL_MARKER) {
-            strokePaint.xfermode = multiplyXfer
-        }
-
-        if (points.size == 1) {
-            val stamp = BrushEngine.evaluateStamp(points[0], preset)
-            strokePaint.alpha = (stamp.alpha * 255).toInt().coerceIn(10, 255)
-            strokePaint.strokeWidth = (stamp.majorRadius * 2f).coerceAtLeast(1f)
-            canvas.drawPoint(points[0].x, points[0].y, strokePaint)
-            strokePaint.maskFilter = null; strokePaint.pathEffect = null; strokePaint.xfermode = prevXfer
-            return 1
-        }
-
-        val isMonolineOrSnapped = shapeType != ShapeType.FREEHAND || preset.tool in setOf(
-            BrushTool.TECHNICAL_PEN, BrushTool.BALLPOINT_PEN, BrushTool.FINELINER,
-            BrushTool.MECHANICAL_PENCIL, BrushTool.HIGHLIGHTER, BrushTool.ALCOHOL_MARKER,
-            BrushTool.DASHED_PEN, BrushTool.CONSTRUCTION_LINE, BrushTool.CALLOUT_ARROW,
-        )
-        if (isMonolineOrSnapped) {
-            val stamp = BrushEngine.evaluateStamp(points[points.size / 2], preset)
-            strokePaint.alpha = (stamp.alpha * 255).toInt().coerceIn(10, 255)
-            strokePaint.strokeWidth = (stamp.majorRadius * 2f).coerceAtLeast(1f)
-            val path = if (strokeId != null && predicted == null) {
-                cachedStrokePaths.getOrPut(strokeId) { buildSmoothOrStraightPath(points, shapeType != ShapeType.FREEHAND) }
-            } else {
-                reusableWetPath.apply {
-                    reset()
-                    moveTo(points[0].x, points[0].y)
-                    for (i in 1 until points.size) lineTo(points[i].x, points[i].y)
-                    if (predicted != null) lineTo(predicted.first, predicted.second)
-                }
-            }
-            canvas.drawPath(path, strokePaint)
-            strokePaint.maskFilter = null; strokePaint.pathEffect = null; strokePaint.xfermode = prevXfer
-            return 1
-        }
-
-        // Variable-width Pressure + Tilt + Barrel Roll rendering (Fountain, G-Pen, Graphite Tilt, Charcoal, Watercolor, Airbrush, Smudge)
-        // At ultra-low zoom (< 0.25x), fast-path to cached single path to stay < 4ms/frame!
-        if (safeZoom < 0.25f && strokeId != null) {
-            val stamp = BrushEngine.evaluateStamp(points[points.size / 2], preset)
-            strokePaint.alpha = (stamp.alpha * 255).toInt().coerceIn(12, 255)
-            strokePaint.strokeWidth = (stamp.majorRadius * 2f).coerceAtLeast(1f)
-            val path = cachedStrokePaths.getOrPut(strokeId) { buildSmoothOrStraightPath(points, straight = true) }
-            canvas.drawPath(path, strokePaint)
-            strokePaint.maskFilter = null; strokePaint.pathEffect = null; strokePaint.xfermode = prevXfer
-            return 1
-        }
-
-        var calls = 0
-        for (i in 1 until points.size) {
-            val p0 = points[i - 1]
-            val p1 = points[i]
-            val stamp = BrushEngine.evaluateStamp(p1, preset)
-            strokePaint.alpha = (stamp.alpha * 255).toInt().coerceIn(12, 255)
-            strokePaint.strokeWidth = (stamp.majorRadius * 2f).coerceAtLeast(0.8f)
-            canvas.drawLine(p0.x, p0.y, p1.x, p1.y, strokePaint)
-            calls++
-        }
-        if (predicted != null) {
-            val last = points.last()
-            canvas.drawLine(last.x, last.y, predicted.first, predicted.second, strokePaint)
-            calls++
-        }
-        strokePaint.maskFilter = null; strokePaint.pathEffect = null; strokePaint.xfermode = prevXfer
-        return calls
-    }
-
-    private fun buildSmoothOrStraightPath(points: List<StrokePoint>, straight: Boolean): Path = Path().apply {
-        moveTo(points[0].x, points[0].y)
-        if (straight) {
-            for (i in 1 until points.size) lineTo(points[i].x, points[i].y)
-        } else {
-            for (i in 1 until points.size) {
-                val prev = points[i - 1]; val curr = points[i]
-                quadTo(prev.x, prev.y, (prev.x + curr.x) * 0.5f, (prev.y + curr.y) * 0.5f)
-            }
-            lineTo(points.last().x, points.last().y)
-        }
     }
 
     private fun drawRulerOverlay(canvas: Canvas) {

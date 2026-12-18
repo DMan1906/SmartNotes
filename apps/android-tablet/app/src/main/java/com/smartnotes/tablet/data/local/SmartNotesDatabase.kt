@@ -168,6 +168,19 @@ interface SmartNotesDao {
     @Query("DELETE FROM canvas_ai_notes WHERE id = :id")
     suspend fun deleteAiNoteCard(id: String)
 
+    // --- Independent Per-Tool Configs & Customizable Dock Slots ---
+    @Query("SELECT * FROM tool_configs")
+    suspend fun getAllToolConfigs(): List<ToolConfigEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertToolConfig(config: ToolConfigEntity)
+
+    @Query("SELECT * FROM dock_slots WHERE modeKey = :modeKey ORDER BY slotIndex ASC")
+    suspend fun getDockSlots(modeKey: String): List<DockSlotEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertDockSlots(slots: List<DockSlotEntity>)
+
     // --- CRDT Outbox ---
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun enqueueCrdtUpdate(outbox: CrdtOutboxEntity)
@@ -188,9 +201,11 @@ interface SmartNotesDao {
         SmartTapeEntity::class,
         CanvasTextLabelEntity::class,
         CanvasAiNoteEntity::class,
+        ToolConfigEntity::class,
+        DockSlotEntity::class,
         CrdtOutboxEntity::class,
     ],
-    version = 5,
+    version = 6,
     exportSchema = false,
 )
 abstract class SmartNotesDatabase : RoomDatabase() {
@@ -233,6 +248,35 @@ abstract class SmartNotesDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_5_6 = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `vector_strokes` ADD COLUMN `brushParamsJson` TEXT")
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `tool_configs` (
+                        `toolId` TEXT NOT NULL,
+                        `colorHex` TEXT NOT NULL,
+                        `thickness` REAL NOT NULL,
+                        `blendMode` TEXT NOT NULL,
+                        `paramsJson` TEXT NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`toolId`)
+                    )
+                    """.trimIndent(),
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `dock_slots` (
+                        `modeKey` TEXT NOT NULL,
+                        `slotIndex` INTEGER NOT NULL,
+                        `toolId` TEXT NOT NULL,
+                        PRIMARY KEY(`modeKey`, `slotIndex`)
+                    )
+                    """.trimIndent(),
+                )
+            }
+        }
+
         fun getInstance(context: Context): SmartNotesDatabase =
             INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -240,7 +284,7 @@ abstract class SmartNotesDatabase : RoomDatabase() {
                     SmartNotesDatabase::class.java,
                     "smart_notes_offline.db",
                 )
-                    .addMigrations(MIGRATION_4_5)
+                    .addMigrations(MIGRATION_4_5, MIGRATION_5_6)
                     .fallbackToDestructiveMigration()
                     .build()
                     .also { INSTANCE = it }

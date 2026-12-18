@@ -49,11 +49,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowInsetsControllerCompat
+import com.smartnotes.engine.brush.ProBrushEngine
 import com.smartnotes.engine.model.BrushTool
 import com.smartnotes.engine.model.DocumentMode
-import com.smartnotes.engine.model.PageTemplate
-import com.smartnotes.engine.model.SketchSubMode
+import com.smartnotes.engine.model.ShapeType
 import com.smartnotes.engine.profile.WorkspaceCapability
+import com.smartnotes.engine.stylus.FingerInputMode
 import com.smartnotes.tablet.ink.FocusPenGestureManager
 import com.smartnotes.tablet.ink.JetpackInkCanvasView
 import com.smartnotes.tablet.ui.AppScreen
@@ -61,26 +62,29 @@ import com.smartnotes.tablet.ui.WorkspaceViewModel
 import com.smartnotes.tablet.ui.components.AiAssistantDialog
 import com.smartnotes.tablet.ui.components.AiCardTransformBar
 import com.smartnotes.tablet.ui.components.AppUpdateDialog
-import com.smartnotes.tablet.ui.components.BrushSettingsPopover
-import com.smartnotes.tablet.ui.components.DocumentTabBar
+import com.smartnotes.tablet.ui.components.BrushLibraryStudioDrawer
 import com.smartnotes.tablet.ui.components.EditAiCardDialog
 import com.smartnotes.tablet.ui.components.EnhancedColorPickerPanel
-import com.smartnotes.tablet.ui.components.FavoriteBrushPresetsBar
 import com.smartnotes.tablet.ui.components.FloatingMathResultChip
-import com.smartnotes.tablet.ui.components.GridConfigPopover
 import com.smartnotes.tablet.ui.components.HyperOsDiagnosticPanel
-import com.smartnotes.tablet.ui.components.InteractiveMinimapOverlay
+import com.smartnotes.tablet.ui.components.InsertSmartPopover
 import com.smartnotes.tablet.ui.components.LayersPanel
 import com.smartnotes.tablet.ui.components.MathLabelTransformBar
 import com.smartnotes.tablet.ui.components.MathNotesPlotDialog
 import com.smartnotes.tablet.ui.components.NotebookSidebar
 import com.smartnotes.tablet.ui.components.PerformanceHudBadge
+import com.smartnotes.tablet.ui.components.PrecisionGuidesPopover
+import com.smartnotes.tablet.ui.components.ProSideQuickSliders
+import com.smartnotes.tablet.ui.components.ProStudioTopBar
 import com.smartnotes.tablet.ui.components.RadialMenuOverlay
+import com.smartnotes.tablet.ui.components.ReferenceCanvasWindow
 import com.smartnotes.tablet.ui.components.SemanticLassoActionBar
 import com.smartnotes.tablet.ui.components.SmartTapeContextMenu
 import com.smartnotes.tablet.ui.components.SmartTapeSecondaryBar
 import com.smartnotes.tablet.ui.components.TransientGestureHudPill
 import com.smartnotes.tablet.ui.components.WorkspaceSettingsDialog
+import com.smartnotes.tablet.ui.components.XiaomiCanvasPillDock
+import com.smartnotes.tablet.ui.components.XiaomiToolSettingsPopover
 import com.smartnotes.tablet.ui.library.CreateDocumentDialog
 import com.smartnotes.tablet.ui.library.LibraryScreen
 import com.smartnotes.tablet.ui.theme.ElectricViolet
@@ -244,20 +248,45 @@ private fun SmartNotesEditorScreen(
     val statusBarTopPx = WindowInsets.statusBars.getTop(density)
     val minFloatingTopPx = (if (state.isFocusMode) statusBarTopPx else 0) + with(density) { 8.dp.roundToPx() }
 
+    val activeConfig = state.activeToolConfig
+    val activeBrushDef = ProBrushEngine.definitionFor(activeConfig.tool)
+
     Column(modifier = Modifier.fillMaxSize()) {
+        // LEVEL 1A — Ultra-Slim Top Bar (max 4 icon actions on right, Artsy|Eng toggle ONLY in SKETCH)
         if (!state.isFocusMode) {
-            DocumentTabBar(
+            ProStudioTopBar(
                 openTabs = state.openTabs,
                 activeDocumentId = state.documentId,
+                mode = state.mode,
+                sketchSubMode = state.sketchSubMode,
+                modeBadge = profile.badgeRo,
+                pageCount = state.pages.size,
                 onBackToLibrary = viewModel::backToLibrary,
                 onSelectTab = viewModel::openDocument,
                 onCloseTab = viewModel::closeTab,
                 onNewTabRequest = { viewModel.setShowCreateInEditor(true) },
+                onSelectSketchSubMode = viewModel::setSketchSubMode,
+                onToggleLayersOrPages = {
+                    if (state.mode == DocumentMode.NOTEBOOK) viewModel.togglePagesSidebar()
+                    else viewModel.toggleLayersDrawer()
+                },
+                onToggleInsertSmart = viewModel::toggleInsertSmartPopover,
+                onTogglePrecisionOrShare = {
+                    if (state.mode == DocumentMode.NOTEBOOK) {
+                        viewModel.showTransientHud("Export pregătit (${state.pages.size} pag.)")
+                    } else {
+                        viewModel.togglePrecisionPopover()
+                    }
+                },
+                onOpenSettings = viewModel::toggleSettingsDialog,
+                onToggleFocusMode = viewModel::toggleFocusMode,
+                onOpenDiagnostics = viewModel::toggleDiagnosticsDialog,
+                onToggleDockEdge = viewModel::toggleToolbarDockEdge,
             )
         }
 
         Box(modifier = Modifier.weight(1f).fillMaxSize()) {
-            // 1. Unified 120Hz Pan/Zoom/Palm-Rejection/ShapeSnap/SmartTape Native Canvas
+            // 1. Unified 120Hz Pro Studio 6-Engine Native Canvas (>90% clean canvas)
             AndroidView(
                 modifier = Modifier.fillMaxSize(),
                 factory = { ctx ->
@@ -280,6 +309,10 @@ private fun SmartNotesEditorScreen(
                         onAiCardTransformed = viewModel::updateAiCardLive,
                         onAiCardTransformFinished = viewModel::commitAiCardTransform,
                         onAiCardDeletedByEraser = viewModel::deleteAiCard,
+                        onCanvasDrawTouchStart = viewModel::onCanvasDrawTouchStart,
+                        onCanvasDrawTouchEnd = viewModel::onCanvasDrawTouchEnd,
+                        onFloodFillTapped = viewModel::applyFloodFillAt,
+                        onLiquifyDrag = viewModel::applyLiquifyAt,
                         onPerfMetrics = viewModel::updatePerfMetrics,
                     )
                 },
@@ -287,15 +320,18 @@ private fun SmartNotesEditorScreen(
                     view.documentMode = state.mode
                     view.notebookPages = state.pages
                     view.activeBrushPreset = state.activeBrush
-                    view.activeColorHex = state.activeColorHex
+                    view.activeToolConfig = activeConfig
+                    view.activeColorHex = activeConfig.colorHex
                     view.activeLayerId = state.activeLayerId
                     view.eyedropperActive = state.eyedropperActive
-                    view.highlighterAutoStraight = state.highlighterAutoStraight
+                    view.highlighterAutoStraight = activeConfig.params.autoStraighten || state.highlighterAutoStraight
                     view.shapeSnapEnabled = state.shapeSnapEnabled
                     view.scribbleToEraseEnabled = state.scribbleToEraseEnabled
                     view.showPerfHud = state.showPerfHud
                     view.rulerState = state.ruler
                     view.gridConfig = state.grid
+                    view.symmetryConfig = state.symmetry
+                    view.precisionGuides = state.precisionGuides
                     view.isDarkMode = state.isDarkMode
                     view.selectedStrokeIds = state.selectedStrokeIds
                     view.selectedMathLabelId = state.selectedMathLabelId
@@ -312,145 +348,38 @@ private fun SmartNotesEditorScreen(
                 },
             )
 
-            // 2. Bug 1: Dynamic Mode-Specific Floating Toolbar driven strictly by WorkspaceToolProfile
+            // LEVEL 1C — Procreate-style Side Quick-Sliders (ONLY in SKETCH and DRAWING)
+            if (!state.isFocusMode && state.mode != DocumentMode.NOTEBOOK) {
+                ProSideQuickSliders(
+                    thickness = activeConfig.thickness,
+                    minThickness = activeBrushDef.minThickness,
+                    maxThickness = activeBrushDef.maxThickness,
+                    opacity = activeConfig.params.opacity,
+                    eyedropperActive = state.eyedropperActive,
+                    activeColorHex = activeConfig.colorHex,
+                    onThicknessChange = viewModel::setBrushWidth,
+                    onOpacityChange = viewModel::setBrushOpacity,
+                    onToggleEyedropper = viewModel::toggleEyedropper,
+                    modifier = Modifier
+                        .align(Alignment.CenterStart)
+                        .displayCutoutPadding()
+                        .padding(start = 10.dp),
+                )
+            }
+
+            // LEVEL 1B — Xiaomi Canvas Floating Pill Dock (max 6–7 customizable vertical tool slots)
             if (!state.isFocusMode) {
-                val toolbarAlignment = if (state.toolbarDockedBottom) Alignment.BottomCenter else Alignment.TopCenter
+                val dockAlign = if (state.toolbarDockedBottom) Alignment.BottomCenter else Alignment.TopCenter
                 Column(
                     modifier = Modifier
-                        .align(toolbarAlignment)
+                        .align(dockAlign)
                         .displayCutoutPadding()
                         .then(if (state.toolbarDockedBottom) Modifier.navigationBarsPadding() else Modifier)
                         .padding(vertical = 10.dp, horizontal = 12.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Surface(
-                        modifier = Modifier.border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(18.dp)),
-                        shape = RoundedCornerShape(18.dp),
-                        color = GlassSurfaceDark,
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .horizontalScroll(rememberScrollState())
-                                .padding(horizontal = 10.dp, vertical = 4.dp),
-                            horizontalArrangement = Arrangement.spacedBy(5.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            // Mode Badge (Caiet / Schiță / Desen)
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(ElectricViolet.copy(alpha = 0.25f))
-                                    .padding(horizontal = 9.dp, vertical = 5.dp),
-                            ) {
-                                Text(
-                                    text = profile.badgeRo,
-                                    color = ElectricViolet,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Bold,
-                                )
-                            }
-
-                            // Prominent Artsy | Engineering sub-mode toggle ONLY in SKETCH mode
-                            if (state.mode == DocumentMode.SKETCH) {
-                                FilterChip(
-                                    selected = state.sketchSubMode == SketchSubMode.ARTSY,
-                                    onClick = { viewModel.setSketchSubMode(SketchSubMode.ARTSY) },
-                                    label = { Text("Artsy", fontSize = 11.sp) },
-                                )
-                                FilterChip(
-                                    selected = state.sketchSubMode == SketchSubMode.ENGINEERING,
-                                    onClick = { viewModel.setSketchSubMode(SketchSubMode.ENGINEERING) },
-                                    label = { Text("Engineering", fontSize = 11.sp) },
-                                )
-                            }
-
-                            // Strictly mode-specific tools & brushes from WorkspaceToolProfile
-                            profile.tools.forEach { desc ->
-                                val selected = state.activeBrush.tool == desc.tool ||
-                                    (desc.tool == BrushTool.ERASER_STROKE && state.activeBrush.tool == BrushTool.ERASER_PARTIAL)
-                                FilterChip(
-                                    selected = selected,
-                                    onClick = {
-                                        if (selected && desc.tool != BrushTool.HAND_PAN &&
-                                            desc.tool != BrushTool.SEMANTIC_LASSO &&
-                                            desc.tool != BrushTool.SMART_TAPE
-                                        ) {
-                                            viewModel.toggleBrushPopover()
-                                        } else {
-                                            viewModel.selectBrush(desc.tool)
-                                        }
-                                    },
-                                    label = { Text("${desc.icon} ${desc.labelRo}", fontSize = 11.sp) },
-                                )
-                            }
-
-                            TextButton(onClick = viewModel::toggleBrushPopover) { Text("🎚", fontSize = 14.sp) }
-                            TextButton(onClick = viewModel::toggleColorPicker) { Text("🎨", fontSize = 14.sp) }
-
-                            // Layers (Simple on Sketch, Full Pro on Drawing; hidden on Notebook)
-                            if (profile.hasCapability(WorkspaceCapability.SIMPLE_LAYERS) ||
-                                profile.hasCapability(WorkspaceCapability.FULL_LAYERS_PRO)
-                            ) {
-                                TextButton(onClick = viewModel::toggleLayersDrawer) {
-                                    Text(stringResource(R.string.layers_title), fontSize = 11.sp, color = Color.White)
-                                }
-                            }
-
-                            // Notebook Pages & Margin Expansion ONLY on NOTEBOOK
-                            if (profile.hasCapability(WorkspaceCapability.NOTEBOOK_PAGES)) {
-                                TextButton(onClick = viewModel::togglePagesSidebar) {
-                                    Text("${stringResource(R.string.pages_sidebar)} (${state.pages.size})", fontSize = 11.sp, color = ElectricViolet)
-                                }
-                            }
-
-                            // Dynamic Grids ONLY on SKETCH / DRAWING
-                            if (profile.hasCapability(WorkspaceCapability.DYNAMIC_GRIDS)) {
-                                TextButton(onClick = viewModel::toggleGridPopover) {
-                                    Text(stringResource(R.string.grid_title), fontSize = 11.sp, color = Color.White)
-                                }
-                            }
-
-                            // Magnetic Ruler ONLY on SKETCH
-                            if (profile.hasCapability(WorkspaceCapability.RULER_PROTRACTOR)) {
-                                TextButton(onClick = viewModel::toggleRuler) {
-                                    Text(
-                                        stringResource(R.string.ruler_toggle),
-                                        fontSize = 11.sp,
-                                        color = if (state.ruler.visible) ElectricViolet else Color.White,
-                                    )
-                                }
-                            }
-
-                            // Math (fx) ONLY on NOTEBOOK & SKETCH (Engineering)
-                            if (profile.hasCapability(WorkspaceCapability.MATH_FX)) {
-                                TextButton(onClick = { viewModel.openMathDialogWithExpression("") }) {
-                                    Text("fx", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = ElectricViolet)
-                                }
-                            }
-
-                            // Audio Sync ONLY on NOTEBOOK
-                            if (profile.hasCapability(WorkspaceCapability.AUDIO_SYNC)) {
-                                TextButton(onClick = viewModel::toggleAudioRecording) {
-                                    Text(
-                                        if (state.isAudioRecording) "⏹ Rec" else "🎙",
-                                        fontSize = 12.sp,
-                                        color = if (state.isAudioRecording) Color(0xFFF87171) else Color.White,
-                                    )
-                                }
-                            }
-
-                            TextButton(onClick = viewModel::toggleAiDialog) { Text("✨ AI", fontSize = 11.sp, color = ElectricViolet) }
-                            TextButton(onClick = viewModel::undo) { Text("↶", color = Color.White, fontSize = 16.sp) }
-                            TextButton(onClick = viewModel::redo) { Text("↷", color = Color.White, fontSize = 16.sp) }
-                            TextButton(onClick = viewModel::toggleToolbarDockEdge) { Text("⇅", color = Color.LightGray, fontSize = 13.sp) }
-                            TextButton(onClick = viewModel::toggleSettingsDialog) { Text("⚙", color = Color.White) }
-                            TextButton(onClick = viewModel::toggleDiagnosticsDialog) { Text("✒️", color = ElectricViolet) }
-                            TextButton(onClick = viewModel::toggleFocusMode) { Text("Focus", fontSize = 11.sp, color = ElectricViolet) }
-                        }
-                    }
-
-                    // Bug 2: Smart Tape Secondary Bar (ONLY in NOTEBOOK when SMART_TAPE is active)
+                    // Contextual bars ONLY when relevant tool/selection is active
                     if (state.mode == DocumentMode.NOTEBOOK && state.activeBrush.tool == BrushTool.SMART_TAPE) {
                         val pageTapes = state.smartTapes.filter { it.pageIndex == state.activePageIndex }
                         SmartTapeSecondaryBar(
@@ -461,14 +390,6 @@ private fun SmartNotesEditorScreen(
                         )
                     }
 
-                    // Favorite Brush Presets Bar
-                    FavoriteBrushPresetsBar(
-                        presets = state.favoriteBrushPresets,
-                        onApplyPreset = viewModel::applyFavoriteBrushPreset,
-                        onDeletePreset = viewModel::deleteFavoriteBrushPreset,
-                    )
-
-                    // Semantic Lasso contextual action bar (covers strokes + MathResultObjects + AI Note Cards)
                     SemanticLassoActionBar(
                         selectedCount = state.selectedStrokeIds.size + state.selectedMathLabelIds.size + state.selectedAiCardIds.size,
                         supportsMath = profile.hasCapability(WorkspaceCapability.MATH_FX),
@@ -478,6 +399,44 @@ private fun SmartNotesEditorScreen(
                         onExplain = viewModel::toggleAiDialog,
                         onCalculateMath = viewModel::calculateSelectedLassoStrokes,
                         onClearSelection = { viewModel.setLassoSelection(emptySet(), emptySet(), emptySet()) },
+                    )
+
+                    // LEVEL 2 — Dedicated Xiaomi Canvas Per-Tool Popover anchored cleanly right above the dock
+                    if (state.showBrushPopover) {
+                        XiaomiToolSettingsPopover(
+                            config = activeConfig,
+                            onUpdateConfig = viewModel::updateActiveToolConfig,
+                            onSelectEraserMode = viewModel::selectBrush,
+                            onOpenBrushLibrary = { viewModel.openBrushLibrary(startInStudio = false, slotIndex = null) },
+                            onOpenBrushStudio = { viewModel.openBrushLibrary(startInStudio = true, slotIndex = null) },
+                            onClose = viewModel::toggleBrushPopover,
+                        )
+                    }
+
+                    // Bottom Floating Pill Dock
+                    XiaomiCanvasPillDock(
+                        dockSlots = state.dockSlots,
+                        activeTool = state.activeBrush.tool,
+                        toolConfigs = state.toolConfigs,
+                        quickColors = state.quickColors,
+                        canUndo = state.canUndo,
+                        canRedo = state.canRedo,
+                        autoMinimiseDock = state.autoMinimiseDock,
+                        drawWithFingers = state.penSettings.fingerInputMode == FingerInputMode.DRAW_WITH_FINGER,
+                        isMinimisedWhileDrawing = state.isDrawingActive,
+                        onUndo = viewModel::undo,
+                        onRedo = viewModel::redo,
+                        onToolTap = viewModel::onDockToolTap,
+                        onToolLongPress = { slotIdx, _ -> viewModel.onDockToolLongPress(slotIdx) },
+                        onQuickColorTap = viewModel::selectColor,
+                        onQuickColorLongPress = viewModel::saveActiveColorToQuickSlot,
+                        onToggleColorWheel = viewModel::toggleColorPicker,
+                        onInsertText = { viewModel.selectBrush(BrushTool.TEXT_TOOL) },
+                        onInsertShape = { viewModel.insertVectorShape(ShapeType.RECTANGLE, viewportWidthPx, viewportHeightPx) },
+                        onToggleAutoMinimise = viewModel::toggleAutoMinimiseDock,
+                        onToggleDrawWithFingers = viewModel::toggleDrawWithFingers,
+                        onOpenStylusSettings = viewModel::toggleSettingsDialog,
+                        onToggleDockEdge = viewModel::toggleToolbarDockEdge,
                     )
                 }
             } else {
@@ -494,92 +453,22 @@ private fun SmartNotesEditorScreen(
                 }
             }
 
-            // 3. Bottom-Left Controls: Notebook (+ Page & Audio Play) vs Endless Canvas (Scenes)
-            if (!state.isFocusMode) {
-                Surface(
-                    modifier = Modifier
-                        .align(Alignment.BottomStart)
-                        .navigationBarsPadding()
-                        .displayCutoutPadding()
-                        .padding(14.dp)
-                        .border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(14.dp)),
-                    shape = RoundedCornerShape(14.dp),
-                    color = GlassSurfaceDark,
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        if (profile.hasCapability(WorkspaceCapability.NOTEBOOK_PAGES)) {
-                            TextButton(onClick = { viewModel.appendNotebookPage(PageTemplate.DOTTED) }) {
-                                Text(stringResource(R.string.add_page), color = ElectricViolet, fontSize = 12.sp)
-                            }
-                            if (profile.hasCapability(WorkspaceCapability.AUDIO_SYNC)) {
-                                TextButton(onClick = viewModel::playDocumentAudioFromStart) {
-                                    Text("▶ Audio", fontSize = 11.sp, color = Color(0xFF94A3B8))
-                                }
-                            }
-                        } else {
-                            Text(stringResource(R.string.scenes_title), color = Color.LightGray, fontSize = 11.sp)
-                            TextButton(onClick = { viewModel.saveCurrentViewportAsScene(viewportWidthPx, viewportHeightPx) }) {
-                                Text("+ ${stringResource(R.string.add_scene)}", fontSize = 11.sp, color = ElectricViolet)
-                            }
-                            if (state.scenes.isNotEmpty()) {
-                                TextButton(onClick = { viewModel.nextPresentationScene(viewportWidthPx, viewportHeightPx) }) {
-                                    Text("▶ (${state.scenes.size})", fontSize = 11.sp, color = Color.White)
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // 4. Discreet Zoom Controls (- | 100% | +)
-            if (!state.isFocusMode) {
-                Surface(
-                    modifier = Modifier
-                        .align(if (state.toolbarDockedBottom) Alignment.TopEnd else Alignment.BottomCenter)
-                        .displayCutoutPadding()
-                        .then(if (!state.toolbarDockedBottom) Modifier.navigationBarsPadding() else Modifier)
-                        .padding(14.dp)
-                        .border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(14.dp)),
-                    shape = RoundedCornerShape(14.dp),
-                    color = GlassSurfaceDark,
-                ) {
-                    Row(modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
-                        TextButton(onClick = { viewModel.zoomOut(viewportWidthPx, viewportHeightPx) }) {
-                            Text("−", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Bold)
-                        }
-                        TextButton(onClick = { viewModel.resetZoomTo100(viewportWidthPx, viewportHeightPx) }) {
-                            Text("${(state.viewport.zoom * 100).toInt()}%", color = ElectricViolet, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                        }
-                        TextButton(onClick = { viewModel.zoomIn(viewportWidthPx, viewportHeightPx) }) {
-                            Text("+", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Bold)
-                        }
-                    }
-                }
-            }
-
-            // 5. Interactive Minimap (Endless Canvas ONLY)
-            if (!state.isFocusMode && state.mode != DocumentMode.NOTEBOOK) {
-                InteractiveMinimapOverlay(
+            // Floating Reference Window (Drawing mode when enabled in Precision & Guides)
+            if (!state.isFocusMode && state.mode == DocumentMode.DRAWING && state.precisionGuides.referenceWindowVisible) {
+                ReferenceCanvasWindow(
                     contentBounds = state.contentBounds,
                     viewport = state.viewport,
                     viewportWidthPx = viewportWidthPx,
                     viewportHeightPx = viewportHeightPx,
-                    onJumpToNormalized = { nx, ny, bounds ->
-                        viewModel.jumpToMinimapNormalized(nx, ny, bounds, viewportWidthPx, viewportHeightPx)
-                    },
+                    onClose = { viewModel.updatePrecisionGuides(state.precisionGuides.copy(referenceWindowVisible = false)) },
                     modifier = Modifier
-                        .align(Alignment.BottomEnd)
-                        .navigationBarsPadding()
+                        .align(Alignment.TopEnd)
                         .displayCutoutPadding()
-                        .padding(14.dp),
+                        .padding(top = 12.dp, end = 12.dp),
                 )
             }
 
-            // 6. Bug 2: Smart Tape Long-Press Floating Context Menu
+            // 6. Smart Tape Long-Press Floating Context Menu
             state.longPressedTape?.let { (tape, sx, sy) ->
                 if (state.mode == DocumentMode.NOTEBOOK) {
                     SmartTapeContextMenu(
@@ -594,7 +483,7 @@ private fun SmartNotesEditorScreen(
                 }
             }
 
-            // 7. Bug 3 & 4: Auto-Detected '=' Floating Math Result Chip (inserts value ONLY, never duplicate '=')
+            // 7. Auto-Detected '=' Floating Math Result Chip (inserts value ONLY, never duplicate '=')
             state.floatingMathSuggestion?.let { sug ->
                 val (sx, sy) = state.viewport.worldToScreen(sug.worldAnchorX, sug.worldAnchorY)
                 FloatingMathResultChip(
@@ -618,7 +507,7 @@ private fun SmartNotesEditorScreen(
                 )
             }
 
-            // 7b. Fix 2: Floating Transform Action Bar above selected MathResultObject
+            // 7b. Floating Transform Action Bar above selected MathResultObject
             state.selectedMathLabelId?.let { selId ->
                 state.canvasTextLabels.firstOrNull { it.id == selId }?.let { lbl ->
                     val bb = lbl.worldBoundingBox()
@@ -638,7 +527,7 @@ private fun SmartNotesEditorScreen(
                 }
             }
 
-            // 7b-2. Bug 5: Floating Action Bar directly above selected AI Explain Card
+            // 7b-2. Floating Action Bar directly above selected AI Explain Card
             state.selectedAiCardId?.let { selAiId ->
                 state.pinnedAiCards.firstOrNull { it.cardId == selAiId }?.let { card ->
                     val bb = card.worldBoundingBox()
@@ -660,7 +549,7 @@ private fun SmartNotesEditorScreen(
                 }
             }
 
-            // 7c. Fix 1: Discreet Performance HUD (FPS / Frame ms / Draw Calls)
+            // 7c. Discreet Performance HUD (FPS / Frame ms / Draw Calls)
             if (state.showPerfHud) {
                 PerformanceHudBadge(
                     metrics = state.perfMetrics,
@@ -668,57 +557,99 @@ private fun SmartNotesEditorScreen(
                         .align(Alignment.TopStart)
                         .displayCutoutPadding()
                         .then(if (state.isFocusMode) Modifier.statusBarsPadding() else Modifier)
-                        .padding(start = 14.dp, top = 74.dp),
+                        .padding(start = 14.dp, top = 14.dp),
                 )
             }
 
-            // 7d. Fix 5: Focus Pen Pro Transient 1s Gesture HUD Pill
+            // 7d. Focus Pen Pro Transient 1s Gesture HUD Pill
             state.hudToastText?.let { hudText ->
                 TransientGestureHudPill(
                     text = hudText,
                     modifier = Modifier
                         .align(Alignment.TopCenter)
                         .then(if (state.isFocusMode) Modifier.statusBarsPadding() else Modifier)
-                        .padding(top = 74.dp),
+                        .padding(top = 14.dp),
                 )
             }
 
-            // 8. Floating Popovers & Side Drawers
-            if (state.showBrushPopover && !state.isFocusMode) {
-                BrushSettingsPopover(
-                    preset = state.activeBrush,
-                    activeColorHex = state.activeColorHex,
-                    highlighterAutoStraight = state.highlighterAutoStraight,
-                    onWidthChange = viewModel::setBrushWidth,
-                    onOpacityChange = viewModel::setBrushOpacity,
-                    onStabilizerChange = viewModel::setBrushStabilizer,
-                    onPressureCurveChange = viewModel::setBrushPressureCurve,
-                    onHighlighterStraightToggle = viewModel::setHighlighterAutoStraight,
-                    onEraserModeChange = viewModel::selectBrush,
+            // LEVEL 2 — On-Demand Popovers & Drawers (auto-dismiss immediately on canvas stylus touch!)
+            if (state.showBrushLibraryDrawer && !state.isFocusMode) {
+                BrushLibraryStudioDrawer(
+                    initialStudioTab = state.brushLibraryStartStudio,
+                    mode = state.mode,
+                    activeConfig = activeConfig,
+                    activePressureCurve = state.penSettings.pressureCurve,
+                    replacingSlotIndex = state.replacingDockSlotIndex,
+                    onSelectBrushFromLibrary = viewModel::selectBrushFromLibrary,
+                    onUpdateConfig = viewModel::updateActiveToolConfig,
+                    onUpdatePressureCurve = viewModel::setBrushPressureCurve,
                     onSaveFavoritePreset = viewModel::saveFavoriteBrushPreset,
-                    onClose = viewModel::toggleBrushPopover,
-                    modifier = Modifier.align(Alignment.CenterStart).displayCutoutPadding().navigationBarsPadding().padding(start = 14.dp),
+                    onClose = viewModel::closeBrushLibrary,
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .navigationBarsPadding()
+                        .displayCutoutPadding()
+                        .padding(bottom = 86.dp),
                 )
             }
 
             if (state.showColorPicker && !state.isFocusMode) {
                 EnhancedColorPickerPanel(
-                    activeColorHex = state.activeColorHex,
+                    activeColorHex = activeConfig.colorHex,
                     recentColors = state.recentColors,
                     eyedropperActive = state.eyedropperActive,
                     onColorSelected = viewModel::selectColor,
                     onToggleEyedropper = viewModel::toggleEyedropper,
                     onClose = viewModel::toggleColorPicker,
-                    modifier = Modifier.align(Alignment.CenterStart).displayCutoutPadding().navigationBarsPadding().padding(start = 14.dp),
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .navigationBarsPadding()
+                        .displayCutoutPadding()
+                        .padding(end = 18.dp, bottom = 86.dp),
                 )
             }
 
-            if (state.showGridPopover && !state.isFocusMode && profile.hasCapability(WorkspaceCapability.DYNAMIC_GRIDS)) {
-                GridConfigPopover(
-                    config = state.grid,
-                    onUpdate = viewModel::updateGridConfig,
-                    onClose = viewModel::toggleGridPopover,
-                    modifier = Modifier.align(Alignment.CenterEnd).displayCutoutPadding().navigationBarsPadding().padding(end = 14.dp),
+            if (state.showPrecisionPopover && !state.isFocusMode && state.mode != DocumentMode.NOTEBOOK) {
+                PrecisionGuidesPopover(
+                    mode = state.mode,
+                    profile = profile,
+                    ruler = state.ruler,
+                    grid = state.grid,
+                    symmetry = state.symmetry,
+                    guides = state.precisionGuides,
+                    onToggleRuler = viewModel::toggleRuler,
+                    onUpdateGrid = viewModel::updateGridConfig,
+                    onUpdateSymmetry = viewModel::updateSymmetry,
+                    onUpdateGuides = viewModel::updatePrecisionGuides,
+                    onSelectProTool = viewModel::selectBrush,
+                    onClose = viewModel::togglePrecisionPopover,
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .displayCutoutPadding()
+                        .padding(top = 10.dp, end = 14.dp),
+                )
+            }
+
+            if (state.showInsertSmartPopover && !state.isFocusMode) {
+                InsertSmartPopover(
+                    profile = profile,
+                    isAudioRecording = state.isAudioRecording,
+                    sceneCount = state.scenes.size,
+                    onInsertText = { viewModel.selectBrush(BrushTool.TEXT_TOOL) },
+                    onInsertShape = { st -> viewModel.insertVectorShape(st, viewportWidthPx, viewportHeightPx) },
+                    onImportFile = onLaunchImportPicker,
+                    onOpenMath = { viewModel.openMathDialogWithExpression("") },
+                    onOpenAi = viewModel::toggleAiDialog,
+                    onSelectSmartTape = { viewModel.selectBrush(BrushTool.SMART_TAPE) },
+                    onToggleAudioRecord = viewModel::toggleAudioRecording,
+                    onPlayAudio = viewModel::playDocumentAudioFromStart,
+                    onSaveScene = { viewModel.saveCurrentViewportAsScene(viewportWidthPx, viewportHeightPx) },
+                    onNextScene = { viewModel.nextPresentationScene(viewportWidthPx, viewportHeightPx) },
+                    onClose = viewModel::toggleInsertSmartPopover,
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .displayCutoutPadding()
+                        .padding(top = 10.dp, end = 14.dp),
                 )
             }
 
@@ -742,8 +673,13 @@ private fun SmartNotesEditorScreen(
                     onToggleClippingMask = viewModel::toggleClippingMask,
                     onToggleReference = viewModel::toggleReferenceLayer,
                     onMergeDown = viewModel::mergeLayerDown,
+                    onLayerHsbChange = viewModel::setLayerHsb,
                     onClose = viewModel::toggleLayersDrawer,
-                    modifier = Modifier.align(Alignment.CenterEnd).displayCutoutPadding().navigationBarsPadding().padding(end = 14.dp),
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .displayCutoutPadding()
+                        .navigationBarsPadding()
+                        .padding(top = 10.dp, end = 14.dp),
                 )
             }
 
@@ -756,7 +692,11 @@ private fun SmartNotesEditorScreen(
                     onChangePageTemplate = viewModel::setNotebookPageTemplate,
                     onDeletePage = viewModel::deleteNotebookPage,
                     onMarginExpansionChange = viewModel::setMarginExpansion,
-                    modifier = Modifier.align(Alignment.CenterEnd).displayCutoutPadding().navigationBarsPadding().padding(end = 14.dp),
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .displayCutoutPadding()
+                        .navigationBarsPadding()
+                        .padding(top = 10.dp, end = 14.dp),
                 )
             }
 
@@ -768,7 +708,7 @@ private fun SmartNotesEditorScreen(
                 )
             }
 
-            // 9. Bug 1: Mode-Aware Stylus Radial Menu (Gentle Pinch)
+            // Mode-Aware Stylus Radial Menu (Gentle Pinch)
             RadialMenuOverlay(
                 state = state.radialMenu,
                 slots = profile.radialSlots,
@@ -780,6 +720,7 @@ private fun SmartNotesEditorScreen(
                         "layers" -> viewModel.toggleLayersDrawer()
                         "math" -> viewModel.openMathDialogWithExpression("")
                         "ruler" -> viewModel.toggleRuler()
+                        "focus" -> viewModel.toggleFocusMode()
                     }
                 },
                 onDismiss = {

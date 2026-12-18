@@ -50,13 +50,40 @@ data class WorkspaceToolProfile(
     val badgeRo: String,
     val badgeEn: String,
     val tools: List<ToolDescriptor>,
+    val defaultDockSlots: List<BrushTool>,
     val capabilities: Set<WorkspaceCapability>,
     val radialSlots: List<RadialSlot>,
     val defaultTool: BrushTool,
 ) {
     fun supportsTool(tool: BrushTool): Boolean =
         tools.any { it.tool == tool } ||
-            (tool == BrushTool.ERASER_PARTIAL && tools.any { it.tool == BrushTool.ERASER_STROKE || it.tool == BrushTool.KNEADED_ERASER })
+            defaultDockSlots.contains(tool) ||
+            (tool == BrushTool.ERASER_PARTIAL && tools.any { it.tool == BrushTool.ERASER_STROKE || it.tool == BrushTool.KNEADED_ERASER }) ||
+            isExtraLibraryBrushAllowed(tool)
+
+    private fun isExtraLibraryBrushAllowed(tool: BrushTool): Boolean = when (mode) {
+        DocumentMode.NOTEBOOK -> tool in setOf(
+            BrushTool.GEL_PEN, BrushTool.CALLIGRAPHY_PEN, BrushTool.FLAT_ITALIC_NIB,
+            BrushTool.BRUSH_LETTERING, BrushTool.FINELINER, BrushTool.MECHANICAL_PENCIL,
+            BrushTool.GRAPHITE_PENCIL, BrushTool.DASHED_PEN,
+        )
+        DocumentMode.SKETCH -> when (sketchSubMode) {
+            SketchSubMode.ENGINEERING -> tool in setOf(
+                BrushTool.BALLPOINT_PEN, BrushTool.FINELINER, BrushTool.MECHANICAL_PENCIL,
+                BrushTool.DASHED_PEN, BrushTool.HATCHING_PEN, BrushTool.HIGHLIGHTER,
+                BrushTool.DIMENSION_TOOL, BrushTool.ERASER_PARTIAL,
+            )
+            else -> tool in setOf(
+                BrushTool.BALLPOINT_PEN, BrushTool.GEL_PEN, BrushTool.FOUNTAIN_PEN,
+                BrushTool.SOFT_SHADING_6B, BrushTool.COMPRESSED_CHARCOAL, BrushTool.PASTEL_BRUSH,
+                BrushTool.ALCOHOL_BRUSH_MARKER, BrushTool.POSCA_PAINT_MARKER, BrushTool.INKING_GPEN,
+                BrushTool.DRY_INK_PEN, BrushTool.SUMI_INK_BRUSH, BrushTool.WATERCOLOR_BRUSH,
+                BrushTool.AIRBRUSH, BrushTool.NEON_LIGHT_PEN, BrushTool.HALFTONE_BRUSH,
+                BrushTool.NOISE_SHADING_BRUSH, BrushTool.STIPPLING_SPLATTER, BrushTool.ERASER_STROKE,
+            )
+        }
+        DocumentMode.DRAWING -> tool != BrushTool.SMART_TAPE && tool != BrushTool.DIMENSION_TOOL
+    }
 
     fun hasCapability(cap: WorkspaceCapability): Boolean = cap in capabilities
 
@@ -73,6 +100,14 @@ data class WorkspaceToolProfile(
                 badgeRo = "Caiet",
                 badgeEn = "Notebook",
                 defaultTool = BrushTool.FOUNTAIN_PEN,
+                defaultDockSlots = listOf(
+                    BrushTool.BALLPOINT_PEN,
+                    BrushTool.FOUNTAIN_PEN,
+                    BrushTool.HIGHLIGHTER,
+                    BrushTool.ERASER_STROKE,
+                    BrushTool.SEMANTIC_LASSO,
+                    BrushTool.SMART_TAPE,
+                ),
                 tools = listOf(
                     ToolDescriptor(BrushTool.HAND_PAN, "Mută", "Pan", "✋"),
                     ToolDescriptor(BrushTool.FOUNTAIN_PEN, "Stilou", "Fountain", "✒"),
@@ -99,7 +134,9 @@ data class WorkspaceToolProfile(
                     RadialSlot("Gumă", "Eraser", tool = BrushTool.ERASER_STROKE),
                     RadialSlot("Bandă", "Tape", tool = BrushTool.SMART_TAPE),
                     RadialSlot("Math fx", "Math fx", actionId = "math"),
+                    RadialSlot("Culori", "Colors", actionId = "colors"),
                     RadialSlot("Undo", "Undo", actionId = "undo"),
+                    RadialSlot("Focus", "Focus", actionId = "focus"),
                 ),
             )
 
@@ -110,6 +147,15 @@ data class WorkspaceToolProfile(
                     badgeRo = "Schiță • Artsy",
                     badgeEn = "Sketch • Artsy",
                     defaultTool = BrushTool.GRAPHITE_PENCIL,
+                    defaultDockSlots = listOf(
+                        BrushTool.GRAPHITE_PENCIL,
+                        BrushTool.CHARCOAL_PENCIL,
+                        BrushTool.FINELINER,
+                        BrushTool.ALCOHOL_MARKER,
+                        BrushTool.WATERCOLOR_BRUSH,
+                        BrushTool.KNEADED_ERASER,
+                        BrushTool.SEMANTIC_LASSO,
+                    ),
                     tools = listOf(
                         ToolDescriptor(BrushTool.HAND_PAN, "Mută", "Pan", "✋"),
                         ToolDescriptor(BrushTool.GRAPHITE_PENCIL, "Grafit", "Graphite", "✏"),
@@ -142,6 +188,15 @@ data class WorkspaceToolProfile(
                     badgeRo = "Schiță • Engineering",
                     badgeEn = "Sketch • Engineering",
                     defaultTool = BrushTool.TECHNICAL_PEN,
+                    defaultDockSlots = listOf(
+                        BrushTool.TECHNICAL_PEN,
+                        BrushTool.CONSTRUCTION_LINE,
+                        BrushTool.DASHED_PEN,
+                        BrushTool.HIGHLIGHTER,
+                        BrushTool.ERASER_STROKE,
+                        BrushTool.DIMENSION_TOOL,
+                        BrushTool.SEMANTIC_LASSO,
+                    ),
                     tools = listOf(
                         ToolDescriptor(BrushTool.HAND_PAN, "Mută", "Pan", "✋"),
                         ToolDescriptor(BrushTool.TECHNICAL_PEN, "Tehnic", "Technical", "✒"),
@@ -175,6 +230,15 @@ data class WorkspaceToolProfile(
                 badgeRo = "Desen",
                 badgeEn = "Drawing",
                 defaultTool = BrushTool.INKING_GPEN,
+                defaultDockSlots = listOf(
+                    BrushTool.INKING_GPEN,
+                    BrushTool.GRAPHITE_PENCIL,
+                    BrushTool.WATERCOLOR_BRUSH,
+                    BrushTool.OIL_IMPASTO,
+                    BrushTool.AIRBRUSH,
+                    BrushTool.SMUDGE_BLEND,
+                    BrushTool.ERASER_STROKE,
+                ),
                 tools = listOf(
                     ToolDescriptor(BrushTool.HAND_PAN, "Mută", "Pan", "✋"),
                     ToolDescriptor(BrushTool.WATERCOLOR_BRUSH, "Acuarelă", "Watercolor", "💧"),

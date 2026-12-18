@@ -134,6 +134,7 @@ data class StrokeEntity(
     val maxY: Float,
     val pointsJson: String,
     val shapeType: String = "freehand",
+    val brushParamsJson: String? = null,
 )
 
 @Entity(
@@ -268,6 +269,26 @@ data class CanvasAiNoteEntity(
     val anchorWorldY: Float,
     val createdAt: Long,
     val updatedAt: Long,
+)
+
+@Entity(tableName = "tool_configs")
+data class ToolConfigEntity(
+    @PrimaryKey val toolId: String,
+    val colorHex: String,
+    val thickness: Float,
+    val blendMode: String,
+    val paramsJson: String,
+    val updatedAt: Long,
+)
+
+@Entity(
+    tableName = "dock_slots",
+    primaryKeys = ["modeKey", "slotIndex"],
+)
+data class DockSlotEntity(
+    val modeKey: String,
+    val slotIndex: Int,
+    val toolId: String,
 )
 
 @Entity(

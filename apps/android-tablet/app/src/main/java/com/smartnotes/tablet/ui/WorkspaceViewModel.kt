@@ -10,6 +10,8 @@ import com.smartnotes.engine.ai.PinnedAiNoteCard
 import com.smartnotes.engine.ai.SpatialSourceRef
 import com.smartnotes.engine.brush.BrushEngine
 import com.smartnotes.engine.brush.BrushPreset
+import com.smartnotes.engine.brush.ProBrushEngine
+import com.smartnotes.engine.brush.ToolConfig
 import com.smartnotes.engine.grid.DynamicGridType
 import com.smartnotes.engine.grid.GridConfig
 import com.smartnotes.engine.layer.LayerStackManager
@@ -28,6 +30,7 @@ import com.smartnotes.engine.model.PageTemplate
 import com.smartnotes.engine.model.PressureCurve
 import com.smartnotes.engine.model.ShapeType
 import com.smartnotes.engine.model.SketchSubMode
+import com.smartnotes.engine.model.StrokeBrushParams
 import com.smartnotes.engine.model.StrokePoint
 import com.smartnotes.engine.model.VectorStroke
 import com.smartnotes.engine.notebook.NotebookPage
@@ -47,11 +50,17 @@ import com.smartnotes.engine.stylus.HyperOsDiagnosticSnapshot
 import com.smartnotes.engine.stylus.PenAction
 import com.smartnotes.engine.stylus.RadialMenuState
 import com.smartnotes.engine.stylus.SlideGestureTarget
+import com.smartnotes.engine.tools.LiquifyEngine
+import com.smartnotes.engine.tools.PrecisionGuidesState
 import com.smartnotes.engine.tools.RulerState
+import com.smartnotes.engine.tools.SymmetryConfig
+import com.smartnotes.engine.tools.SymmetryEngine
+import com.smartnotes.engine.tools.SymmetryMode
 import com.smartnotes.tablet.audio.AudioRecorderPlayer
 import com.smartnotes.tablet.data.local.BrushPresetEntity
 import com.smartnotes.tablet.data.local.CanvasAiNoteEntity
 import com.smartnotes.tablet.data.local.CanvasTextLabelEntity
+import com.smartnotes.tablet.data.local.DockSlotEntity
 import com.smartnotes.tablet.data.local.DocumentEntity
 import com.smartnotes.tablet.data.local.FolderEntity
 import com.smartnotes.tablet.data.local.LayerEntity
@@ -61,6 +70,7 @@ import com.smartnotes.tablet.data.local.SmartNotesDatabase
 import com.smartnotes.tablet.data.local.SmartTapeEntity
 import com.smartnotes.tablet.data.local.StrokeEntity
 import com.smartnotes.tablet.data.local.ThumbnailGenerator
+import com.smartnotes.tablet.data.local.ToolConfigEntity
 import com.smartnotes.tablet.ink.CanvasPerfMetrics
 import com.smartnotes.tablet.ink.FocusPenGestureManager
 import com.smartnotes.tablet.ink.FocusPenHardwareCommand
@@ -135,6 +145,9 @@ data class WorkspaceUiState(
     val hudToastText: String? = null,            // Fix 5: Transient 1s Focus Pen Pro gesture HUD pill
     val penSettings: FocusPenSettings = FocusPenSettings(),
     val activeBrush: BrushPreset = BrushEngine.defaultPreset(BrushTool.TECHNICAL_PEN),
+    val toolConfigs: Map<BrushTool, ToolConfig> = ProBrushEngine.defaultToolConfigMap(),
+    val dockSlots: List<BrushTool> = WorkspaceToolProfile.forMode(DocumentMode.SKETCH, SketchSubMode.ARTSY).defaultDockSlots,
+    val quickColors: List<String> = listOf("#F8FAFCFF", "#EF4444FF", "#3B82F6FF", "#2DD4BFFF"),
     val activeColorHex: String = "#F8FAFCFF",
     val recentColors: List<String> = listOf("#F8FAFCFF", "#8B5CF6FF", "#38BDF8FF", "#34D399FF", "#FBBF24FF", "#F43F5EFF"),
     val layers: List<CanvasLayer> = emptyList(),
@@ -146,12 +159,19 @@ data class WorkspaceUiState(
     val contentBounds: BoundingBox? = null,
     val ruler: RulerState = RulerState(),
     val grid: GridConfig = GridConfig(type = DynamicGridType.DOTS),
+    val symmetry: SymmetryConfig = SymmetryConfig(),
+    val precisionGuides: PrecisionGuidesState = PrecisionGuidesState(),
     val radialMenu: RadialMenuState = RadialMenuState(),
     val diagnostics: HyperOsDiagnosticSnapshot = HyperOsDiagnosticSnapshot(),
     val showLayersDrawer: Boolean = false,
     val showPagesSidebar: Boolean = false,
     val showColorPicker: Boolean = false,
     val showBrushPopover: Boolean = false,
+    val showBrushLibraryDrawer: Boolean = false,
+    val brushLibraryStartStudio: Boolean = false,
+    val replacingDockSlotIndex: Int? = null,
+    val showPrecisionPopover: Boolean = false,
+    val showInsertSmartPopover: Boolean = false,
     val showGridPopover: Boolean = false,
     val showMathDialog: Boolean = false,
     val showAiDialog: Boolean = false,
@@ -160,7 +180,11 @@ data class WorkspaceUiState(
     val showCreateInEditorDialog: Boolean = false,
     val eyedropperActive: Boolean = false,
     val highlighterAutoStraight: Boolean = false,
-    val toolbarDockedBottom: Boolean = false,
+    val toolbarDockedBottom: Boolean = true, // Xiaomi Canvas Bottom Floating Pill Dock by default
+    val autoMinimiseDock: Boolean = false,
+    val isDrawingActive: Boolean = false,
+    val canUndo: Boolean = false,
+    val canRedo: Boolean = false,
     val favoriteBrushPresets: List<BrushPresetEntity> = emptyList(),
     val selectedStrokeIds: Set<String> = emptySet(),
     val selectedMathLabelId: String? = null,
@@ -181,7 +205,10 @@ data class WorkspaceUiState(
     val syncBackendUrl: String = "http://192.168.1.100:4000",
     val appUpdate: AppUpdateUiState = AppUpdateUiState(),
     val renderRevision: Long = 0L,
-)
+) {
+    val activeToolConfig: ToolConfig
+        get() = toolConfigs[activeBrush.tool] ?: ProBrushEngine.defaultToolConfig(activeBrush.tool)
+}
 
 class WorkspaceViewModel(application: Application) : AndroidViewModel(application) {
     private val db = SmartNotesDatabase.getInstance(application)
@@ -224,8 +251,32 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
 
     init {
         observeLibraryData()
+        loadSavedToolConfigs()
         if (gitHubUpdater.isEnabled()) {
             checkForAppUpdate(silentIfUpToDate = true)
+        }
+    }
+
+    private fun loadSavedToolConfigs() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val saved = db.dao().getAllToolConfigs()
+            if (saved.isEmpty()) return@launch
+            val merged = ProBrushEngine.defaultToolConfigMap().toMutableMap()
+            for (entity in saved) {
+                val tool = runCatching { BrushTool.valueOf(entity.toolId.uppercase()) }.getOrNull() ?: continue
+                val blend = runCatching { BlendModeType.valueOf(entity.blendMode.uppercase()) }.getOrDefault(BlendModeType.NORMAL)
+                val params = runCatching { json.decodeFromString<StrokeBrushParams>(entity.paramsJson) }
+                    .getOrDefault(ProBrushEngine.defaultToolConfig(tool).params)
+                merged[tool] = ToolConfig(tool, entity.colorHex, entity.thickness, params, blend)
+            }
+            _uiState.update { st ->
+                val activeCfg = merged[st.activeBrush.tool] ?: st.activeToolConfig
+                st.copy(
+                    toolConfigs = merged,
+                    activeBrush = ProBrushEngine.toLegacyBrushPreset(activeCfg),
+                    activeColorHex = activeCfg.colorHex,
+                )
+            }
         }
     }
 
@@ -668,6 +719,9 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
             val storedStrokes = db.dao().getStrokes(documentId).mapNotNull { se ->
                 runCatching {
                     val pts = json.decodeFromString<List<StrokePoint>>(se.pointsJson)
+                    val parsedParams = se.brushParamsJson?.let { raw ->
+                        runCatching { json.decodeFromString<StrokeBrushParams>(raw) }.getOrNull()
+                    }
                     VectorStroke(
                         strokeId = se.strokeId,
                         layerId = se.layerId,
@@ -681,9 +735,16 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                         points = pts,
                         pageIndex = se.pageIndex,
                         shapeType = runCatching { ShapeType.valueOf(se.shapeType.uppercase()) }.getOrDefault(ShapeType.FREEHAND),
+                        brushParams = parsedParams,
                     )
                 }.getOrNull()
             }
+
+            val profileForMode = WorkspaceToolProfile.forMode(mode, _uiState.value.sketchSubMode)
+            val modeKey = dockModeKey(mode, _uiState.value.sketchSubMode)
+            val savedDockSlots = db.dao().getDockSlots(modeKey)
+                .mapNotNull { slot -> runCatching { BrushTool.valueOf(slot.toolId.uppercase()) }.getOrNull() }
+                .takeIf { it.isNotEmpty() } ?: profileForMode.defaultDockSlots
 
             withContext(Dispatchers.Main) {
                 clearActiveCanvasState()
@@ -697,10 +758,11 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                 }
 
                 // Bug 1: Rebuild WorkspaceToolProfile strictly for this document's mode & coerce active tool
-                val profile = WorkspaceToolProfile.forMode(mode, _uiState.value.sketchSubMode)
+                val profile = profileForMode
                 val coercedTool = profile.coerceTool(_uiState.value.activeBrush.tool)
                 focusPenController.setActiveTool(coercedTool)
-                val coercedBrush = BrushEngine.defaultPreset(coercedTool)
+                val toolCfg = _uiState.value.toolConfigs[coercedTool] ?: ProBrushEngine.defaultToolConfig(coercedTool)
+                val coercedBrush = ProBrushEngine.toLegacyBrushPreset(toolCfg)
 
                 // Frame page nicely in Notebook mode, or center origin in Endless Canvas
                 val initialViewport = if (mode == DocumentMode.NOTEBOOK) {
@@ -719,7 +781,11 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                         coverColorHex = doc.coverColorHex,
                         mode = mode,
                         toolProfile = profile,
+                        dockSlots = savedDockSlots,
                         activeBrush = coercedBrush,
+                        activeColorHex = toolCfg.colorHex,
+                        canUndo = undoStack.isNotEmpty(),
+                        canRedo = redoStack.isNotEmpty(),
                         layers = layerManager.getLayers(),
                         activeLayerId = layerManager.getActiveLayer().layerId,
                         pages = if (mode == DocumentMode.NOTEBOOK) pageManager.getPages() else emptyList(),
@@ -916,15 +982,246 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun toggleLayersDrawer() {
-        _uiState.update { it.copy(showLayersDrawer = !it.showLayersDrawer, showPagesSidebar = false) }
+        _uiState.update {
+            it.copy(
+                showLayersDrawer = !it.showLayersDrawer,
+                showPagesSidebar = false,
+                showPrecisionPopover = false,
+                showInsertSmartPopover = false,
+                showBrushPopover = false,
+                showBrushLibraryDrawer = false,
+                showColorPicker = false,
+            )
+        }
     }
 
     fun togglePagesSidebar() {
-        _uiState.update { it.copy(showPagesSidebar = !it.showPagesSidebar, showLayersDrawer = false) }
+        _uiState.update {
+            it.copy(
+                showPagesSidebar = !it.showPagesSidebar,
+                showLayersDrawer = false,
+                showPrecisionPopover = false,
+                showInsertSmartPopover = false,
+                showBrushPopover = false,
+                showBrushLibraryDrawer = false,
+                showColorPicker = false,
+            )
+        }
     }
 
-    fun toggleColorPicker() { _uiState.update { it.copy(showColorPicker = !it.showColorPicker, showBrushPopover = false) } }
-    fun toggleBrushPopover() { _uiState.update { it.copy(showBrushPopover = !it.showBrushPopover, showColorPicker = false, showGridPopover = false) } }
+    fun toggleColorPicker() {
+        _uiState.update {
+            it.copy(
+                showColorPicker = !it.showColorPicker,
+                showBrushPopover = false,
+                showBrushLibraryDrawer = false,
+                showPrecisionPopover = false,
+                showInsertSmartPopover = false,
+            )
+        }
+    }
+
+    fun toggleBrushPopover() {
+        _uiState.update {
+            it.copy(
+                showBrushPopover = !it.showBrushPopover,
+                showColorPicker = false,
+                showGridPopover = false,
+                showBrushLibraryDrawer = false,
+                showPrecisionPopover = false,
+                showInsertSmartPopover = false,
+            )
+        }
+    }
+
+    fun togglePrecisionPopover() {
+        _uiState.update {
+            it.copy(
+                showPrecisionPopover = !it.showPrecisionPopover,
+                showInsertSmartPopover = false,
+                showBrushPopover = false,
+                showBrushLibraryDrawer = false,
+                showColorPicker = false,
+                showLayersDrawer = false,
+                showPagesSidebar = false,
+            )
+        }
+    }
+
+    fun toggleInsertSmartPopover() {
+        _uiState.update {
+            it.copy(
+                showInsertSmartPopover = !it.showInsertSmartPopover,
+                showPrecisionPopover = false,
+                showBrushPopover = false,
+                showBrushLibraryDrawer = false,
+                showColorPicker = false,
+                showLayersDrawer = false,
+                showPagesSidebar = false,
+            )
+        }
+    }
+
+    fun openBrushLibrary(startInStudio: Boolean = false, slotIndex: Int? = null) {
+        _uiState.update {
+            it.copy(
+                showBrushLibraryDrawer = true,
+                brushLibraryStartStudio = startInStudio,
+                replacingDockSlotIndex = slotIndex,
+                showBrushPopover = false,
+                showColorPicker = false,
+                showPrecisionPopover = false,
+                showInsertSmartPopover = false,
+            )
+        }
+    }
+
+    fun closeBrushLibrary() {
+        _uiState.update { it.copy(showBrushLibraryDrawer = false, replacingDockSlotIndex = null) }
+    }
+
+    fun closeAllPopovers() {
+        _uiState.update {
+            it.copy(
+                showBrushPopover = false,
+                showBrushLibraryDrawer = false,
+                showColorPicker = false,
+                showPrecisionPopover = false,
+                showInsertSmartPopover = false,
+                showGridPopover = false,
+                showLayersDrawer = false,
+                showPagesSidebar = false,
+                replacingDockSlotIndex = null,
+            )
+        }
+    }
+
+    fun onCanvasDrawTouchStart() {
+        val st = _uiState.value
+        val hasOpenPopover = st.showBrushPopover || st.showBrushLibraryDrawer || st.showColorPicker ||
+            st.showPrecisionPopover || st.showInsertSmartPopover || st.showGridPopover ||
+            st.showLayersDrawer || st.showPagesSidebar
+        if (hasOpenPopover || st.autoMinimiseDock) {
+            _uiState.update {
+                it.copy(
+                    showBrushPopover = false,
+                    showBrushLibraryDrawer = false,
+                    showColorPicker = false,
+                    showPrecisionPopover = false,
+                    showInsertSmartPopover = false,
+                    showGridPopover = false,
+                    showLayersDrawer = false,
+                    showPagesSidebar = false,
+                    replacingDockSlotIndex = null,
+                    isDrawingActive = true,
+                )
+            }
+        }
+    }
+
+    fun onCanvasDrawTouchEnd() {
+        if (_uiState.value.isDrawingActive) {
+            _uiState.update { it.copy(isDrawingActive = false) }
+        }
+    }
+
+    fun toggleAutoMinimiseDock(enabled: Boolean) {
+        _uiState.update { it.copy(autoMinimiseDock = enabled) }
+    }
+
+    fun toggleDrawWithFingers(enabled: Boolean) {
+        val mode = if (enabled) {
+            com.smartnotes.engine.stylus.FingerInputMode.DRAW_WITH_FINGER
+        } else {
+            com.smartnotes.engine.stylus.FingerInputMode.PAN_CANVAS
+        }
+        updatePenSettings(_uiState.value.penSettings.copy(fingerInputMode = mode))
+    }
+
+    fun saveActiveColorToQuickSlot(slotIdx: Int) {
+        _uiState.update { st ->
+            if (slotIdx !in st.quickColors.indices) return@update st
+            val next = st.quickColors.toMutableList()
+            next[slotIdx] = st.activeColorHex
+            st.copy(quickColors = next)
+        }
+        showTransientHud("Culoare salvată pe slot #${slotIdx + 1}")
+    }
+
+    fun updateSymmetry(cfg: SymmetryConfig) {
+        _uiState.update { it.copy(symmetry = cfg, renderRevision = it.renderRevision + 1) }
+    }
+
+    fun updatePrecisionGuides(guides: PrecisionGuidesState) {
+        _uiState.update { it.copy(precisionGuides = guides, renderRevision = it.renderRevision + 1) }
+    }
+
+    fun updateActiveToolConfig(updated: ToolConfig) {
+        val legacy = ProBrushEngine.toLegacyBrushPreset(updated)
+        _uiState.update { st ->
+            st.copy(
+                toolConfigs = st.toolConfigs + (updated.tool to updated),
+                activeBrush = legacy,
+                activeColorHex = updated.colorHex,
+                highlighterAutoStraight = if (updated.tool == BrushTool.HIGHLIGHTER) updated.params.autoStraighten else st.highlighterAutoStraight,
+            )
+        }
+        persistToolConfigAsync(updated)
+    }
+
+    fun onDockToolTap(slotIndex: Int, slotTool: BrushTool) {
+        val st = _uiState.value
+        val isEraserGroup = slotTool == BrushTool.ERASER_STROKE || slotTool == BrushTool.ERASER_PARTIAL || slotTool == BrushTool.KNEADED_ERASER
+        val activeIsSameSlot = st.activeBrush.tool == slotTool ||
+            (isEraserGroup && (st.activeBrush.tool == BrushTool.ERASER_STROKE || st.activeBrush.tool == BrushTool.ERASER_PARTIAL || st.activeBrush.tool == BrushTool.KNEADED_ERASER))
+        if (activeIsSameSlot && slotTool != BrushTool.HAND_PAN && slotTool != BrushTool.SEMANTIC_LASSO && slotTool != BrushTool.SMART_TAPE) {
+            toggleBrushPopover()
+        } else {
+            selectBrush(slotTool)
+        }
+    }
+
+    fun onDockToolLongPress(slotIndex: Int) {
+        openBrushLibrary(startInStudio = false, slotIndex = slotIndex)
+    }
+
+    fun selectBrushFromLibrary(tool: BrushTool) {
+        val st = _uiState.value
+        val slotIdx = st.replacingDockSlotIndex
+        if (slotIdx != null && slotIdx in st.dockSlots.indices) {
+            val nextSlots = st.dockSlots.toMutableList()
+            nextSlots[slotIdx] = tool
+            val key = dockModeKey(st.mode, st.sketchSubMode)
+            _uiState.update { it.copy(dockSlots = nextSlots, showBrushLibraryDrawer = false, replacingDockSlotIndex = null) }
+            viewModelScope.launch(Dispatchers.IO) {
+                db.dao().upsertDockSlots(
+                    nextSlots.mapIndexed { idx, t -> DockSlotEntity(key, idx, t.name.lowercase()) },
+                )
+            }
+        } else {
+            _uiState.update { it.copy(showBrushLibraryDrawer = false, replacingDockSlotIndex = null) }
+        }
+        selectBrush(tool)
+    }
+
+    private fun dockModeKey(mode: DocumentMode, subMode: SketchSubMode): String =
+        if (mode == DocumentMode.SKETCH) "sketch_${subMode.name.lowercase()}" else mode.name.lowercase()
+
+    private fun persistToolConfigAsync(cfg: ToolConfig) {
+        viewModelScope.launch(Dispatchers.IO) {
+            db.dao().upsertToolConfig(
+                ToolConfigEntity(
+                    toolId = cfg.tool.name.lowercase(),
+                    colorHex = cfg.colorHex,
+                    thickness = cfg.thickness,
+                    blendMode = cfg.blendMode.name.lowercase(),
+                    paramsJson = json.encodeToString(cfg.params),
+                    updatedAt = System.currentTimeMillis(),
+                ),
+            )
+        }
+    }
+
     fun toggleGridPopover() { _uiState.update { it.copy(showGridPopover = !it.showGridPopover, showBrushPopover = false) } }
     fun toggleMathDialog() { _uiState.update { it.copy(showMathDialog = !it.showMathDialog) } }
     fun toggleAiDialog() { _uiState.update { it.copy(showAiDialog = !it.showAiDialog) } }
@@ -933,11 +1230,13 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
     fun setSyncBackendUrl(url: String) { _uiState.update { it.copy(syncBackendUrl = url) } }
 
     fun setBrushOpacity(opacity: Float) {
-        _uiState.update { it.copy(activeBrush = it.activeBrush.copy(opacity = opacity.coerceIn(0.1f, 1f))) }
+        val cfg = _uiState.value.activeToolConfig
+        updateActiveToolConfig(cfg.copy(params = cfg.params.copy(opacity = opacity.coerceIn(0.05f, 1f))))
     }
 
     fun setBrushStabilizer(strength: Float) {
-        _uiState.update { it.copy(activeBrush = it.activeBrush.copy(stabilizerStrength = strength.coerceIn(0f, 0.9f))) }
+        val cfg = _uiState.value.activeToolConfig
+        updateActiveToolConfig(cfg.copy(params = cfg.params.copy(stabilizer = strength.coerceIn(0f, 0.9f))))
     }
 
     fun setBrushPressureCurve(curve: PressureCurve) {
@@ -1334,11 +1633,14 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
         val nextProfile = WorkspaceToolProfile.forMode(DocumentMode.SKETCH, subMode)
         val coercedTool = nextProfile.coerceTool(st.activeBrush.tool)
         focusPenController.setActiveTool(coercedTool)
+        val cfg = st.toolConfigs[coercedTool] ?: ProBrushEngine.defaultToolConfig(coercedTool)
         _uiState.update {
             it.copy(
                 sketchSubMode = subMode,
                 toolProfile = nextProfile,
-                activeBrush = BrushEngine.defaultPreset(coercedTool),
+                dockSlots = nextProfile.defaultDockSlots,
+                activeBrush = ProBrushEngine.toLegacyBrushPreset(cfg),
+                activeColorHex = cfg.colorHex,
                 showBrushPopover = false,
             )
         }
@@ -1792,26 +2094,183 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun selectBrush(tool: BrushTool) {
         focusPenController.setActiveTool(tool)
-        val preset = BrushEngine.defaultPreset(tool)
+        val st = _uiState.value
+        val cfg = st.toolConfigs[tool] ?: ProBrushEngine.defaultToolConfig(tool)
+        val preset = ProBrushEngine.toLegacyBrushPreset(cfg)
         _uiState.update {
             it.copy(
                 activeBrush = preset,
+                activeColorHex = cfg.colorHex,
+                toolConfigs = it.toolConfigs + (tool to cfg),
                 radialMenu = RadialMenuState(isOpen = false),
             )
         }
     }
 
     fun setBrushWidth(width: Float) {
-        _uiState.update {
-            it.copy(activeBrush = it.activeBrush.copy(baseWidth = width.coerceIn(1f, 64f)))
-        }
+        val cfg = _uiState.value.activeToolConfig
+        val def = ProBrushEngine.definitionFor(cfg.tool)
+        updateActiveToolConfig(cfg.copy(thickness = width.coerceIn(def.minThickness, def.maxThickness)))
     }
 
     fun selectColor(hexRgba: String) {
+        val cfg = _uiState.value.activeToolConfig
+        val updatedCfg = cfg.copy(colorHex = hexRgba)
         _uiState.update { st ->
             val updatedRecent = (listOf(hexRgba) + st.recentColors.filterNot { it == hexRgba }).take(8)
-            st.copy(activeColorHex = hexRgba, recentColors = updatedRecent)
+            st.copy(
+                activeColorHex = hexRgba,
+                toolConfigs = st.toolConfigs + (updatedCfg.tool to updatedCfg),
+                recentColors = updatedRecent,
+            )
         }
+        persistToolConfigAsync(updatedCfg)
+    }
+
+    fun setLayerHsb(layerId: String, hueDeg: Float, sat: Float, bright: Float) {
+        val updated = layerManager.getLayers().map { l ->
+            if (l.layerId == layerId) {
+                l.copy(
+                    hueShiftDeg = hueDeg.coerceIn(-180f, 180f),
+                    saturationScale = sat.coerceIn(0f, 2f),
+                    brightnessShift = bright.coerceIn(-0.6f, 0.6f),
+                )
+            } else l
+        }
+        layerManager = LayerStackManager(updated)
+        layerManager.selectLayer(layerId)
+        syncLayersState()
+    }
+
+    fun insertVectorShape(shapeType: ShapeType, viewportWidthPx: Float, viewportHeightPx: Float) {
+        val st = _uiState.value
+        val (cx, cy) = st.viewport.screenToWorld(viewportWidthPx * 0.5f, viewportHeightPx * 0.48f)
+        val r = (75f / st.viewport.zoom.coerceAtLeast(0.25f)).coerceIn(30f, 220f)
+        val rawPts = when (shapeType) {
+            ShapeType.SQUARE -> listOf(
+                StrokePoint(cx - r, cy - r, 0.7f, 0f, 0f, 0L),
+                StrokePoint(cx + r, cy - r, 0.7f, 0f, 0f, 10L),
+                StrokePoint(cx + r, cy + r, 0.7f, 0f, 0f, 20L),
+                StrokePoint(cx - r, cy + r, 0.7f, 0f, 0f, 30L),
+            )
+            ShapeType.RECTANGLE -> listOf(
+                StrokePoint(cx - r * 1.4f, cy - r * 0.85f, 0.7f, 0f, 0f, 0L),
+                StrokePoint(cx + r * 1.4f, cy - r * 0.85f, 0.7f, 0f, 0f, 10L),
+                StrokePoint(cx + r * 1.4f, cy + r * 0.85f, 0.7f, 0f, 0f, 20L),
+                StrokePoint(cx - r * 1.4f, cy + r * 0.85f, 0.7f, 0f, 0f, 30L),
+            )
+            ShapeType.TRIANGLE -> listOf(
+                StrokePoint(cx, cy - r, 0.7f, 0f, 0f, 0L),
+                StrokePoint(cx + r * 1.05f, cy + r * 0.85f, 0.7f, 0f, 0f, 10L),
+                StrokePoint(cx - r * 1.05f, cy + r * 0.85f, 0.7f, 0f, 0f, 20L),
+            )
+            ShapeType.ARROW -> listOf(
+                StrokePoint(cx - r * 1.2f, cy, 0.7f, 0f, 0f, 0L),
+                StrokePoint(cx + r * 1.2f, cy, 0.7f, 0f, 0f, 10L),
+                StrokePoint(cx + r * 0.75f, cy - r * 0.38f, 0.7f, 0f, 0f, 20L),
+                StrokePoint(cx + r * 1.2f, cy, 0.7f, 0f, 0f, 30L),
+                StrokePoint(cx + r * 0.75f, cy + r * 0.38f, 0.7f, 0f, 0f, 40L),
+            )
+            else -> (0..36).map { i ->
+                val a = (2.0 * kotlin.math.PI * i / 36.0)
+                StrokePoint(cx + kotlin.math.cos(a).toFloat() * r, cy + kotlin.math.sin(a).toFloat() * r, 0.7f, 0f, 0f, i * 4L)
+            }
+        }
+        val pageBounds = if (st.mode == DocumentMode.NOTEBOOK) {
+            NotebookPageLayout.pageBounds(st.pages, st.activePageIndex)
+        } else null
+        val pts = if (pageBounds != null) {
+            rawPts.map { pt ->
+                val (px, py) = NotebookPageLayout.clampPointToBounds(pt.x, pt.y, pageBounds)
+                pt.copy(x = px, y = py)
+            }
+        } else rawPts
+        val cfg = st.activeToolConfig
+        onStrokeCommitted(
+            VectorStroke(
+                strokeId = "shp_${UUID.randomUUID().toString().take(10)}",
+                layerId = st.activeLayerId,
+                tool = BrushTool.TECHNICAL_PEN,
+                color = cfg.colorHex,
+                baseWidth = cfg.thickness.coerceIn(2f, 12f),
+                blendMode = BlendModeType.NORMAL,
+                createdAt = System.currentTimeMillis(),
+                bbox = BoundingBox.fromPoints(pts),
+                points = pts,
+                pageIndex = if (st.mode == DocumentMode.NOTEBOOK) st.activePageIndex else null,
+                shapeType = shapeType,
+                brushParams = cfg.params,
+            ),
+        )
+    }
+
+    fun applyFloodFillAt(worldX: Float, worldY: Float) {
+        val st = _uiState.value
+        val refLayerId = layerManager.getReferenceLayer()?.layerId
+        val candidates = loadedStrokes.values.filter { s ->
+            (refLayerId == null || s.layerId == refLayerId) &&
+                s.bbox.expandBy(20f).contains(worldX, worldY)
+        }
+        val target = candidates.minByOrNull { it.bbox.area }
+        val box = target?.bbox ?: BoundingBox(worldX - 48f, worldY - 48f, worldX + 48f, worldY + 48f)
+        // Generate filled wash/marker horizontal fill passes inside the enclosing contour
+        val step = (box.height / 14f).coerceIn(6f, 24f)
+        val fillPts = mutableListOf<StrokePoint>()
+        var y = box.minY + step * 0.5f
+        var dir = true
+        var t = 0L
+        while (y <= box.maxY) {
+            val x0 = if (dir) box.minX + 3f else box.maxX - 3f
+            val x1 = if (dir) box.maxX - 3f else box.minX + 3f
+            fillPts += StrokePoint(x0, y, 0.85f, 0f, 0f, t)
+            fillPts += StrokePoint(x1, y, 0.85f, 0f, 0f, t + 8L)
+            y += step
+            dir = !dir
+            t += 16L
+        }
+        if (fillPts.size < 2) return
+        val cfg = st.activeToolConfig
+        onStrokeCommitted(
+            VectorStroke(
+                strokeId = "fill_${UUID.randomUUID().toString().take(10)}",
+                layerId = st.activeLayerId,
+                tool = BrushTool.POSCA_PAINT_MARKER,
+                color = cfg.colorHex,
+                baseWidth = (step * 1.35f).coerceIn(8f, 48f),
+                blendMode = BlendModeType.NORMAL,
+                createdAt = System.currentTimeMillis(),
+                bbox = BoundingBox.fromPoints(fillPts),
+                points = fillPts,
+                pageIndex = if (st.mode == DocumentMode.NOTEBOOK) st.activePageIndex else null,
+                shapeType = ShapeType.FREEHAND,
+                brushParams = StrokeBrushParams(brushId = "color_drop", opacity = cfg.params.opacity, stabilizer = 0f),
+            ),
+        )
+        showTransientHud("ColorDrop Fill aplicat")
+    }
+
+    fun applyLiquifyAt(worldX: Float, worldY: Float, dx: Float, dy: Float) {
+        val st = _uiState.value
+        val g = st.precisionGuides
+        val hits = strokeRTree.query(BoundingBox(worldX - g.liquifyRadius, worldY - g.liquifyRadius, worldX + g.liquifyRadius, worldY + g.liquifyRadius))
+        if (hits.isEmpty()) return
+        for (hit in hits) {
+            if (hit.payload.layerId != st.activeLayerId) continue
+            val deformed = LiquifyEngine.deformPoints(
+                points = hit.payload.points,
+                brushX = worldX,
+                brushY = worldY,
+                dragDx = dx,
+                dragDy = dy,
+                radius = g.liquifyRadius,
+                strength = g.liquifyStrength,
+                mode = g.liquifyMode,
+            )
+            val updated = hit.payload.copy(points = deformed, bbox = BoundingBox.fromPoints(deformed))
+            loadedStrokes[updated.strokeId] = updated
+            strokeRTree.insert(SpatialEntry(updated.strokeId, updated.bbox, updated))
+        }
+        bumpRenderRevision()
     }
 
     fun toggleRuler() {
@@ -1827,10 +2286,12 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
         if (!layerManager.canDrawOnActiveLayer()) return
         val stroke = rawStroke.copy(audioOffsetMs = audioEngine.currentRecordingOffsetMs())
 
+        val eraseHighlighterOnly = _uiState.value.activeToolConfig.params.eraseHighlighterOnly
         if (stroke.tool == BrushTool.ERASER_PARTIAL) {
             val radius = stroke.baseWidth
             val hits = strokeRTree.query(stroke.bbox.expandBy(radius))
             for (hit in hits) {
+                if (eraseHighlighterOnly && hit.payload.tool != BrushTool.HIGHLIGHTER) continue
                 val remaining = hit.payload.points.filter { pt ->
                     stroke.points.none { ep -> kotlin.math.hypot(pt.x - ep.x, pt.y - ep.y) <= radius }
                 }
@@ -1853,6 +2314,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
             val isScribble = stroke.strokeId.startsWith("scribble_")
             val hits = strokeRTree.query(stroke.bbox.expandBy(if (isScribble) 4f else stroke.baseWidth))
             for (hit in hits) {
+                if (!isScribble && eraseHighlighterOnly && hit.payload.tool != BrushTool.HIGHLIGHTER) continue
                 // Fix 4: Scribble-to-Erase deletes ONLY strokes overlapping > 50% with scribble bbox
                 if (isScribble && !ShapeSnapRecognizer.overlapsMoreThanHalf(hit.bounds, stroke.bbox)) {
                     continue
@@ -1866,34 +2328,45 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
             return
         }
 
-        strokeRTree.insert(SpatialEntry(stroke.strokeId, stroke.bbox, stroke))
-        loadedStrokes[stroke.strokeId] = stroke
-        undoStack.addLast(UndoableOp.StrokeAdded(stroke))
+        val stNow = _uiState.value
+        val strokesToCommit = if (stNow.mode == DocumentMode.DRAWING && stNow.symmetry.mode != SymmetryMode.OFF) {
+            SymmetryEngine.generateSymmetricStrokes(stroke, stNow.symmetry)
+        } else {
+            listOf(stroke)
+        }
+
+        for (s in strokesToCommit) {
+            strokeRTree.insert(SpatialEntry(s.strokeId, s.bbox, s))
+            loadedStrokes[s.strokeId] = s
+            undoStack.addLast(UndoableOp.StrokeAdded(s))
+        }
         redoStack.clear()
         bumpRenderRevision()
         scheduleEqualsAutoDetect()
 
         viewModelScope.launch(Dispatchers.IO) {
-            db.dao().upsertStroke(
+            val entities = strokesToCommit.map { s ->
                 StrokeEntity(
-                    strokeId = stroke.strokeId,
+                    strokeId = s.strokeId,
                     documentId = docId,
-                    layerId = stroke.layerId,
-                    pageIndex = stroke.pageIndex,
-                    tool = stroke.tool.name.lowercase(),
-                    color = stroke.color,
-                    baseWidth = stroke.baseWidth,
-                    blendMode = stroke.blendMode.name.lowercase(),
-                    createdAt = stroke.createdAt,
-                    audioOffsetMs = stroke.audioOffsetMs,
-                    minX = stroke.bbox.minX,
-                    minY = stroke.bbox.minY,
-                    maxX = stroke.bbox.maxX,
-                    maxY = stroke.bbox.maxY,
-                    pointsJson = json.encodeToString(stroke.points),
-                    shapeType = stroke.shapeType.name.lowercase(),
-                ),
-            )
+                    layerId = s.layerId,
+                    pageIndex = s.pageIndex,
+                    tool = s.tool.name.lowercase(),
+                    color = s.color,
+                    baseWidth = s.baseWidth,
+                    blendMode = s.blendMode.name.lowercase(),
+                    createdAt = s.createdAt,
+                    audioOffsetMs = s.audioOffsetMs,
+                    minX = s.bbox.minX,
+                    minY = s.bbox.minY,
+                    maxX = s.bbox.maxX,
+                    maxY = s.bbox.maxY,
+                    pointsJson = json.encodeToString(s.points),
+                    shapeType = s.shapeType.name.lowercase(),
+                    brushParamsJson = s.brushParams?.let { json.encodeToString(it) },
+                )
+            }
+            db.dao().upsertStrokes(entities)
             refreshThumbnailNow(docId)
         }
     }
@@ -1995,6 +2468,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                 }
             }
         }
+        _uiState.update { it.copy(canUndo = undoStack.isNotEmpty(), canRedo = redoStack.isNotEmpty()) }
     }
 
     fun redo() {
@@ -2025,6 +2499,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                             maxY = restored.bbox.maxY,
                             pointsJson = json.encodeToString(restored.points),
                             shapeType = restored.shapeType.name.lowercase(),
+                            brushParamsJson = restored.brushParams?.let { json.encodeToString(it) },
                         ),
                     )
                 }
@@ -2079,6 +2554,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                 }
             }
         }
+        _uiState.update { it.copy(canUndo = undoStack.isNotEmpty(), canRedo = redoStack.isNotEmpty()) }
     }
 
     // --- Layers ---
@@ -2237,6 +2713,8 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
         _uiState.update {
             it.copy(
                 contentBounds = strokeRTree.contentBounds(),
+                canUndo = undoStack.isNotEmpty(),
+                canRedo = redoStack.isNotEmpty(),
                 renderRevision = it.renderRevision + 1,
             )
         }

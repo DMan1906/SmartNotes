@@ -20,42 +20,116 @@ enum class SketchSubMode {
 
 @Serializable
 enum class BrushTool {
-    // Notebook brushes
-    @SerialName("fountain_pen") FOUNTAIN_PEN,
+    // Cat 1: Writing & Calligraphy
     @SerialName("ballpoint_pen") BALLPOINT_PEN,
-    @SerialName("technical_pen") TECHNICAL_PEN,
-    @SerialName("highlighter") HIGHLIGHTER,
-    // Sketch (Artsy) brushes
-    @SerialName("graphite_pencil") GRAPHITE_PENCIL,
-    @SerialName("charcoal_pencil") CHARCOAL_PENCIL,
-    @SerialName("mechanical_pencil") MECHANICAL_PENCIL,
-    @SerialName("fineliner") FINELINER,
-    @SerialName("alcohol_marker") ALCOHOL_MARKER,
-    @SerialName("hatching_pen") HATCHING_PEN,
-    @SerialName("kneaded_eraser") KNEADED_ERASER,
-    // Sketch (Engineering) brushes
-    @SerialName("construction_line") CONSTRUCTION_LINE,
-    @SerialName("callout_arrow") CALLOUT_ARROW,
-    // Drawing & Illustration brushes
-    @SerialName("watercolor_brush") WATERCOLOR_BRUSH,
-    @SerialName("oil_impasto") OIL_IMPASTO,
-    @SerialName("airbrush") AIRBRUSH,
-    @SerialName("inking_gpen") INKING_GPEN,
-    @SerialName("pastel_brush") PASTEL_BRUSH,
-    @SerialName("smudge_blend") SMUDGE_BLEND,
-    @SerialName("flood_fill") FLOOD_FILL,
-    @SerialName("bezier_pen") BEZIER_PEN,
-    // Legacy & shared tools
+    @SerialName("gel_pen") GEL_PEN,
+    @SerialName("fountain_pen") FOUNTAIN_PEN,
     @SerialName("calligraphy_pen") CALLIGRAPHY_PEN,
+    @SerialName("flat_italic_nib") FLAT_ITALIC_NIB,
+    @SerialName("brush_lettering") BRUSH_LETTERING,
+
+    // Cat 2: Pencils & Charcoal
+    @SerialName("mechanical_pencil") MECHANICAL_PENCIL,
+    @SerialName("graphite_pencil") GRAPHITE_PENCIL,
+    @SerialName("soft_shading_6b") SOFT_SHADING_6B,
+    @SerialName("charcoal_pencil") CHARCOAL_PENCIL,
+    @SerialName("compressed_charcoal") COMPRESSED_CHARCOAL,
+    @SerialName("pastel_brush") PASTEL_BRUSH,
+
+    // Cat 3: Markers & Highlighters
+    @SerialName("highlighter") HIGHLIGHTER,
+    @SerialName("alcohol_marker") ALCOHOL_MARKER,
+    @SerialName("alcohol_brush_marker") ALCOHOL_BRUSH_MARKER,
+    @SerialName("posca_paint_marker") POSCA_PAINT_MARKER,
+
+    // Cat 4: Inking & Illustration
+    @SerialName("inking_gpen") INKING_GPEN,
+    @SerialName("fineliner") FINELINER,
+    @SerialName("dry_ink_pen") DRY_INK_PEN,
+    @SerialName("sumi_ink_brush") SUMI_INK_BRUSH,
+
+    // Cat 5: Wet & Traditional Paint
+    @SerialName("watercolor_brush") WATERCOLOR_BRUSH,
+    @SerialName("watercolor_wash") WATERCOLOR_WASH,
+    @SerialName("gouache_flat") GOUACHE_FLAT,
+    @SerialName("oil_impasto") OIL_IMPASTO,
+    @SerialName("palette_knife") PALETTE_KNIFE,
+
+    // Cat 6: Airbrush & Light
+    @SerialName("airbrush") AIRBRUSH,
+    @SerialName("hard_airbrush") HARD_AIRBRUSH,
+    @SerialName("neon_light_pen") NEON_LIGHT_PEN,
+
+    // Cat 7: Technical, CAD & Hatching
+    @SerialName("technical_pen") TECHNICAL_PEN,
+    @SerialName("construction_line") CONSTRUCTION_LINE,
     @SerialName("dashed_pen") DASHED_PEN,
+    @SerialName("hatching_pen") HATCHING_PEN,
+    @SerialName("callout_arrow") CALLOUT_ARROW,
+    @SerialName("dimension_tool") DIMENSION_TOOL,
+
+    // Cat 8: Textures, Blend & Erasers
+    @SerialName("halftone_brush") HALFTONE_BRUSH,
+    @SerialName("noise_shading_brush") NOISE_SHADING_BRUSH,
+    @SerialName("stippling_splatter") STIPPLING_SPLATTER,
+    @SerialName("smudge_blend") SMUDGE_BLEND,
     @SerialName("eraser_stroke") ERASER_STROKE,
     @SerialName("eraser_partial") ERASER_PARTIAL,
+    @SerialName("kneaded_eraser") KNEADED_ERASER,
+
+    // Specialized Vector / Fill / Selection / Utility Tools
+    @SerialName("flood_fill") FLOOD_FILL,
+    @SerialName("bezier_pen") BEZIER_PEN,
+    @SerialName("gradient_tool") GRADIENT_TOOL,
+    @SerialName("liquify_tool") LIQUIFY_TOOL,
     @SerialName("semantic_lasso") SEMANTIC_LASSO,
+    @SerialName("marquee_rect") MARQUEE_RECT,
+    @SerialName("magic_wand") MAGIC_WAND,
     @SerialName("smart_tape") SMART_TAPE,
     @SerialName("text_tool") TEXT_TOOL,
     @SerialName("laser_pointer") LASER_POINTER,
     @SerialName("hand_pan") HAND_PAN,
 }
+
+@Serializable
+enum class LineStyleType(val labelRo: String) {
+    @SerialName("solid") SOLID("Continuă"),
+    @SerialName("dashed") DASHED("Întreruptă"),
+    @SerialName("dotted") DOTTED("Punctată"),
+    @SerialName("dash_dot") DASH_DOT("Axă (-·-)"),
+}
+
+@Serializable
+enum class PencilHardness(val label: String, val darkness: Float, val grainBias: Float) {
+    @SerialName("2h") H2("2H", 0.52f, 0.85f),
+    @SerialName("hb") HB("HB", 0.74f, 0.72f),
+    @SerialName("2b") B2("2B", 0.90f, 0.62f),
+    @SerialName("6b") B6("6B", 1.00f, 0.52f),
+}
+
+@Serializable
+data class StrokeBrushParams(
+    val brushId: String = "",
+    val opacity: Float = 1.0f,
+    val pressureSensitivity: Float = 0.65f,
+    val tiltSensitivity: Float = 0.50f,
+    val tipSize: Float = 4f,
+    val wetness: Float = 0.0f,
+    val softness: Float = 0.0f,
+    val grain: Float = 0.0f,
+    val tipAngleDeg: Float = 35f,
+    val flow: Float = 1.0f,
+    val stabilizer: Float = 0.25f,
+    val colorMix: Float = 0.0f,
+    val lineStyle: LineStyleType = LineStyleType.SOLID,
+    val hardness: PencilHardness = PencilHardness.HB,
+    val taperStart: Float = 0.0f,
+    val taperEnd: Float = 0.0f,
+    val spacing: Float = 0.22f,
+    val scatter: Float = 0.0f,
+    val autoStraighten: Boolean = false,
+    val eraseHighlighterOnly: Boolean = false,
+)
 
 @Serializable
 enum class PageOrientation {
@@ -64,11 +138,21 @@ enum class PageOrientation {
 }
 
 @Serializable
-enum class BlendModeType {
-    @SerialName("normal") NORMAL,
-    @SerialName("multiply") MULTIPLY,
-    @SerialName("screen") SCREEN,
-    @SerialName("overlay") OVERLAY,
+enum class BlendModeType(val labelRo: String) {
+    @SerialName("normal") NORMAL("Normal"),
+    @SerialName("multiply") MULTIPLY("Multiply"),
+    @SerialName("screen") SCREEN("Screen"),
+    @SerialName("overlay") OVERLAY("Overlay"),
+    @SerialName("soft_light") SOFT_LIGHT("Soft Light"),
+    @SerialName("hard_light") HARD_LIGHT("Hard Light"),
+    @SerialName("color_dodge") COLOR_DODGE("Color Dodge"),
+    @SerialName("color_burn") COLOR_BURN("Color Burn"),
+    @SerialName("linear_burn") LINEAR_BURN("Linear Burn"),
+    @SerialName("difference") DIFFERENCE("Difference"),
+    @SerialName("hue") HUE("Hue"),
+    @SerialName("saturation") SATURATION("Saturation"),
+    @SerialName("color") COLOR("Color"),
+    @SerialName("luminosity") LUMINOSITY("Luminosity"),
 }
 
 @Serializable
@@ -189,6 +273,7 @@ data class VectorStroke(
     val points: List<StrokePoint>,
     val pageIndex: Int? = null,
     @SerialName("shape_type") val shapeType: ShapeType = ShapeType.FREEHAND,
+    @SerialName("brush_params") val brushParams: StrokeBrushParams? = null,
 ) {
     val isSharpPolygon: Boolean
         get() = shapeType == ShapeType.TRIANGLE ||
@@ -210,6 +295,11 @@ data class CanvasLayer(
     @SerialName("alpha_lock") val alphaLock: Boolean = false,
     @SerialName("clipping_mask") val clippingMask: Boolean = false,
     @SerialName("is_reference_layer") val isReferenceLayer: Boolean = false,
+    val hueShiftDeg: Float = 0f,
+    val saturationScale: Float = 1f,
+    val brightnessShift: Float = 0f,
+    val blurRadiusPx: Float = 0f,
+    val groupName: String? = null,
 )
 
 @Serializable
