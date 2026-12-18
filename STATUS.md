@@ -11,18 +11,14 @@
   - `services/sync-backend` — Node.js + Fastify + Yjs CRDT + WebSocket + S3/Postgres (5/5 Vitest trecute).
   - `services/ai-worker` — Python FastAPI + SymPy/Pint + PyMuPDF + DOCX + DBSCAN + RAG (7/7 Pytest trecute).
   - `apps/companion-web` — Next.js Companion Dock, Camera Drop & Live Mirror (`next build` verde).
-- **Aplicația Android (`apps/android-tablet`) — 35/35 `:core-engine:test` + `:app:testGithubDebugUnitTest` trecute & APK debug/release semnat compilat:**
-  - **Library & Dashboard** cu Room DB (v5, migrare non-distructivă 4→5), foldere, tag-uri, Trash, thumbnail-uri persistente, Multi-Tab bar, căutare cu Backspace funcțional & buton `✕` Clear, și Edge-to-Edge `WindowInsets.safeDrawing` pe toate ecranele.
-  - **Navigare & Viewport 120Hz:** Pan/Zoom fluide (`0.08x..12x`), Palm Rejection, 2-finger Undo / 3-finger Redo, Minimap, Scenes, Pagini Caiet + Margin Expansion (cu blocare strictă a scrisului în afara paginii și `clipRect` în modul `NOTEBOOK`).
-  - **Fix-urile critice testate pe Xiaomi Pad 8 Pro + Focus Pen Pro:**
-    1. Zoom-out fără blocaj/ANR: grid GPU prin AGSL `RuntimeShader` (1 draw call), LOD analitic O(1), `Path` cache-uit per stroke, Performance HUD (FPS/ms/Draws) în Settings.
-    2. Profile de unelte strict separate per mod (`Caiet` / `Schiță Artsy & Engineering` / `Desen`).
-    3. Smart Tape izolat per document & pagină în Room (tap reveal/hide, long-press menu, ștergere cu Guma sau buton).
-    4. Math Notes 100% offline (Shunting-Yard AST + unități + Plot 2D + ML Kit OCR) fără fals pozitive pe litere (`e`, `f`, `t`, cuvinte) și fără `=` duplicat la inserare + rezultate inserate interactive.
-    5. Carduri AI Explain („Inserează”) persistente în Room DB (`canvas_ai_notes`), complet interactive: selecție, drag-move, redimensionare cu reflow text, editare, collapse/expand, copiere, ștergere cu Undo/Redo, Gumă & Lasso.
-    6. Shape Snap cu hold 450ms și **colțuri ascuțite Miter** (`moveTo`/`lineTo`/`close`) pentru pătrat, dreptunghi, triunghi.
-    7. `Scribble-to-Erase` oprit complet în `Schiță`/`Desen` și **`OFF` implicit** în Settings.
-    8. Brush Engine cu presiune 16.384 niveluri, tilt shading (`3.5x–5x`), barrel roll + `FocusPenGestureManager` cu panou **„Detectează gest”** (HyperOS Gesture Recorder) și HUD pill de 1s.
+- **Aplicația Android (`apps/android-tablet`, v0.5.1 / Room DB v6) — 42/42 `:core-engine:test` + `:app:testGithubDebugUnitTest` + `:app:testPlayDebugUnitTest` trecute & APK compilat:**
+  - **Pro Studio UI (Xiaomi Canvas 2-Level) + 36 Brush-uri pe 6 motoare reale de randare** (`VectorRibbon`, `GrainTexture`, `WetPigmentStamp`, `GaussianSoftStamp`, `BristleSmudge`, `PatternStamp`) cu Live S-Curve Preview, stare independentă `Map<BrushTool, ToolConfig>`, și separare strictă per mod (`Caiet` / `Schiță Artsy & Engineering` / `Desen`).
+  - **5 Fix-uri Chirurgicale & Studio Polish v0.5.1 (Audit în `docs/BUGFIX_5_V2_AUDIT.md`):**
+    1. **Math Notes fiabil + Clamping strict în pagină:** Detecție duală `=` (geometric relaxat `|angle| < 28°`, `lenRatio 0.35..2.8`, `xOverlap >= 40%` + fallback OCR ML Kit la trailing `=` + grupare adaptivă pe rând + badge descărcare model OCR) păstrând blocarea fals-pozitivelor (`e`, `f`, cuvinte); `NotebookPageLayout.computeSafePlacementBounds()` (dreapta → dedesubt → deasupra → clamp absolut) aplicat pe Auto, `fx`, Lasso, TextBox, AI Cards + auto-rescue la deschidere.
+    2. **Acuarelă & Markere translucide luminoase pe Dark Mode (`#0D0E12`):** Blending adaptiv la luminozitatea fundalului (`SRC_OVER` calibrat pe Dark Mode, `MULTIPLY` doar pe fundal deschis), mască alpha-only în `BrushTextureAtlas` și izolare per trăsătură (`canvas.saveLayer`) pentru stratificare naturală.
+    3. **Trăsături 100% continue la mișcare rapidă:** Citire completă `MotionEvent.historySize` (stylo + gumă + deget, incluzând `AXIS_TILT` & `AXIS_ORIENTATION`) + `StrokeArcLengthResampler` (Catmull-Rom + arc-length uniform `1.2..6.0px`, cache-uit per trăsătură finalizată).
+    4. **Polish Pro:** Zero dead controls (Export PNG + Share Sheet real, Insert Text Box dialog, French Curve guide, Gradient tool, touch targets ergonomice), Undo/Redo atomic complet (stroke-uri, gumă, Lasso delete, Math/Text, AI Cards, Smart Tape, Layere), excludere mutuală popovere, auto-save debounced `1.5s` + flush garantat în `onPause`/`onStop`.
+    5. **Xiaomi Focus Pen Pro `HardwareStylusBus`:** Interceptare completă în `MainActivity` (`dispatchKeyEvent`, `dispatchGenericMotionEvent`, `dispatchTouchEvent` + scanner `AXIS_GENERIC_1..16` + `InputManager.InputDeviceListener`), 4 secțiuni live în Settings (Dispozitive Detectate, Raw Event Stream 15 evenimente, Gesture Recorder `Listening 5s` cu acțiuni per gest, ghid HyperOS) și mapări Android 14/15 implicite (`KEYCODE_STYLUS_BUTTON_PRIMARY=308`, `SECONDARY=309`, `AXIS_VSCROLL`).
   - **GitHub Auto-Updater** conectat la `DMan1906/SmartNotes` cu verificare automată la pornire, dialog de actualizare + progres descărcare și workflow CI/CD `.github/workflows/release-apk.yml` (la fiecare tag `v*` compilează și publică automat APK-ul în GitHub Releases).
 - **APK gata de instalare:**
   - Debug: `apps/android-tablet/app/build/outputs/apk/github/debug/app-github-debug.apk`

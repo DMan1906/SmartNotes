@@ -5,12 +5,19 @@
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.VIBRATE" />
 
+    <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+    <uses-feature android:name="android.hardware.bluetooth" android:required="false" />
+
     <application
         android:allowBackup="true"
         android:hardwareAccelerated="true"
         android:label="@string/app_name"
         android:supportsRtl="true"
         android:theme="@android:style/Theme.Material.NoActionBar">
+
+        <!-- Standard Android Stylus & Xiaomi HyperOS Focus Pen Pro metadata -->
+        <meta-data android:name="android.view.stylus_support" android:value="true" />
+        <meta-data android:name="miui.stylus.support" android:value="true" />
 
         <provider
             android:name="androidx.core.content.FileProvider"

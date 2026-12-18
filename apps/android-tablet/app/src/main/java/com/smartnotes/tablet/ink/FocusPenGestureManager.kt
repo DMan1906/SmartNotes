@@ -1,6 +1,8 @@
 package com.smartnotes.tablet.ink
 
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import android.view.KeyEvent
 import android.view.MotionEvent
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -9,50 +11,95 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 
 enum class FocusPenGestureSlot(val labelRo: String) {
-    DOUBLE_TAP("Double-Tap / Buton"),
+    DOUBLE_TAP("Double-Tap"),
     SWIPE_UP("Swipe Sus (Corpul pixului)"),
     SWIPE_DOWN("Swipe Jos (Corpul pixului)"),
-    PINCH("Gentle Pinch / Strângere"),
+    PINCH("Gentle Pinch / Squeeze"),
+    FOCUS_BUTTON("Buton Focus / Secundar"),
 }
 
 enum class FocusPenMappedAction(val labelRo: String) {
-    TOGGLE_ERASER("Comută Gumă"),
-    TOGGLE_LASSO("Comută Lasso"),
+    TOGGLE_ERASER("Gumă"),
+    TOGGLE_LASSO("Lasso"),
     UNDO("Undo"),
-    COLOR_PICKER("Color Picker"),
     RADIAL_MENU("Meniu Radial"),
+    BRUSH_SIZE_UP("Brush Size +"),
+    BRUSH_SIZE_DOWN("Brush Size −"),
+    OPACITY_UP("Opacitate +"),
+    OPACITY_DOWN("Opacitate −"),
+    ZOOM_IN("Zoom +"),
+    ZOOM_OUT("Zoom −"),
+    EYEDROPPER("Eyedropper"),
+    COLOR_PICKER("Color Picker"),
 }
 
-data class FocusPenGestureBindings(
-    val doubleTapKeyCode: Int = 311, // KEYCODE_STYLUS_BUTTON_PRIMARY
-    val swipeUpKeyCode: Int = KeyEvent.KEYCODE_PAGE_UP,
-    val swipeDownKeyCode: Int = KeyEvent.KEYCODE_PAGE_DOWN,
-    val pinchKeyCode: Int = 314, // HyperOS Focus Pen Pro Pinch / Secondary
-    val doubleTapAction: FocusPenMappedAction = FocusPenMappedAction.TOGGLE_ERASER,
+data class SlotBinding(
+    val signature: StylusEventSignature,
+    val action: FocusPenMappedAction,
 )
+
+data class FocusPenGestureBindings(
+    val slots: Map<FocusPenGestureSlot, SlotBinding> = defaultSlots(),
+) {
+    fun bindingFor(slot: FocusPenGestureSlot): SlotBinding =
+        slots[slot] ?: defaultSlots().getValue(slot)
+
+    companion object {
+        /**
+         * Smart out-of-the-box Android 14/15 & Xiaomi Focus Pen Pro defaults:
+         * - PRIMARY (308 / BUTTON_STYLUS_PRIMARY) -> Toggle Eraser
+         * - SECONDARY (309 / BUTTON_STYLUS_SECONDARY) -> Radial Menu
+         * - VSCROLL (+) / PAGE_UP -> Brush Size +
+         * - VSCROLL (−) / PAGE_DOWN -> Brush Size −
+         */
+        fun defaultSlots(): Map<FocusPenGestureSlot, SlotBinding> = mapOf(
+            FocusPenGestureSlot.DOUBLE_TAP to SlotBinding(
+                signature = StylusEventSignature("KEY", HardwareStylusBus.KEYCODE_STYLUS_BUTTON_PRIMARY),
+                action = FocusPenMappedAction.TOGGLE_ERASER,
+            ),
+            FocusPenGestureSlot.SWIPE_UP to SlotBinding(
+                signature = StylusEventSignature("VSCROLL", MotionEvent.AXIS_VSCROLL, +1),
+                action = FocusPenMappedAction.BRUSH_SIZE_UP,
+            ),
+            FocusPenGestureSlot.SWIPE_DOWN to SlotBinding(
+                signature = StylusEventSignature("VSCROLL", MotionEvent.AXIS_VSCROLL, -1),
+                action = FocusPenMappedAction.BRUSH_SIZE_DOWN,
+            ),
+            FocusPenGestureSlot.PINCH to SlotBinding(
+                signature = StylusEventSignature("KEY", HardwareStylusBus.KEYCODE_STYLUS_BUTTON_SECONDARY),
+                action = FocusPenMappedAction.RADIAL_MENU,
+            ),
+            FocusPenGestureSlot.FOCUS_BUTTON to SlotBinding(
+                signature = StylusEventSignature("KEY", HardwareStylusBus.KEYCODE_STYLUS_BUTTON_TERTIARY),
+                action = FocusPenMappedAction.UNDO,
+            ),
+        )
+    }
+}
 
 data class FocusPenRecorderState(
     val recordingSlot: FocusPenGestureSlot? = null,
+    val recordingRemainingSec: Int = 0,
     val bindings: FocusPenGestureBindings = FocusPenGestureBindings(),
-    val rawEventLog: List<String> = emptyList(),
+    val statusHint: String? = null,
 )
 
 sealed interface FocusPenHardwareCommand {
     data class ExecuteMappedAction(val action: FocusPenMappedAction) : FocusPenHardwareCommand
-    data class BarrelSwipe(val direction: Int) : FocusPenHardwareCommand // +1 up, -1 down
-    data object OpenRadialMenu : FocusPenHardwareCommand
 }
 
 /**
- * Activity-level Xiaomi Focus Pen Pro Hardware Gesture Manager & Interactive Gesture Recorder ("Detectează gest").
+ * Activity-level Xiaomi Focus Pen Pro Hardware Gesture Manager & 5-Second Real Event Recorder.
  *
- * Intercepts KeyEvents (dispatchKeyEvent) and GenericMotionEvents (AXIS_VSCROLL / AXIS_SCROLL)
- * directly from HyperOS on Xiaomi Pad 8 Pro, supports user-recorded vendor keycodes persisted in
- * SharedPreferences, and feeds live raw event telemetry into Settings.
+ * Consumes events from [HardwareStylusBus] (KeyCode, ScanCode, ActionButton, ButtonState,
+ * AXIS_VSCROLL/HSCROLL, AXIS_GENERIC_1..16), persists all slot bindings & actions in SharedPreferences,
+ * and provides smart Android 14/15 out-of-the-box mappings.
  */
 class FocusPenGestureManager(context: Context) {
 
-    private val prefs = context.getSharedPreferences("focus_pen_gestures_v1", Context.MODE_PRIVATE)
+    private val prefs = context.getSharedPreferences("focus_pen_gestures_v2", Context.MODE_PRIVATE)
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var countdownRunnable: Runnable? = null
 
     private val _state = MutableStateFlow(
         FocusPenRecorderState(bindings = loadBindings()),
@@ -60,17 +107,170 @@ class FocusPenGestureManager(context: Context) {
     val state: StateFlow<FocusPenRecorderState> = _state.asStateFlow()
 
     fun startRecording(slot: FocusPenGestureSlot) {
-        _state.update { it.copy(recordingSlot = slot) }
-        appendLog("🎙 Aștept gest fizic pentru: ${slot.labelRo}...")
+        cancelCountdown()
+        _state.update {
+            it.copy(
+                recordingSlot = slot,
+                recordingRemainingSec = 5,
+                statusHint = "🎙 Listening (5s) pentru „${slot.labelRo}” — apasă butonul sau fă gestul pe pix...",
+            )
+        }
+        scheduleCountdownTick(remainingSec = 5)
     }
 
-    fun cancelRecording() {
-        _state.update { it.copy(recordingSlot = null) }
+    fun cancelRecording(reason: String? = null) {
+        cancelCountdown()
+        _state.update {
+            it.copy(
+                recordingSlot = null,
+                recordingRemainingSec = 0,
+                statusHint = reason,
+            )
+        }
     }
 
-    fun setDoubleTapAction(action: FocusPenMappedAction) {
-        prefs.edit().putString("action_double_tap", action.name).apply()
-        _state.update { it.copy(bindings = it.bindings.copy(doubleTapAction = action)) }
+    fun setSlotAction(slot: FocusPenGestureSlot, action: FocusPenMappedAction) {
+        val current = _state.value.bindings
+        val updatedSlot = current.bindingFor(slot).copy(action = action)
+        prefs.edit().putString("act_${slot.name}", action.name).apply()
+        _state.update {
+            it.copy(
+                bindings = current.copy(slots = current.slots + (slot to updatedSlot)),
+            )
+        }
+    }
+
+    fun resetDefaults() {
+        prefs.edit().clear().apply()
+        _state.update {
+            it.copy(
+                recordingSlot = null,
+                recordingRemainingSec = 0,
+                bindings = FocusPenGestureBindings(),
+                statusHint = "✓ Mapări implicite Android 14/15 restaurate.",
+            )
+        }
+    }
+
+    /**
+     * Processes a captured [RawStylusEvent] from [HardwareStylusBus]:
+     * - If currently recording a gesture slot: binds the FIRST non-hover event signature and saves it!
+     * - Otherwise: resolves the mapped [FocusPenHardwareCommand] (recorded binding OR smart Android 14/15 default).
+     */
+    fun processRawEvent(
+        rawEvent: RawStylusEvent,
+        isTextInputFocused: Boolean = false,
+        isEditorActive: Boolean = true,
+    ): FocusPenHardwareCommand? {
+        if (rawEvent.isHoverOnly) return null
+        if (rawEvent is RawStylusEvent.Key && rawEvent.action != KeyEvent.ACTION_DOWN) return null
+        if (rawEvent is RawStylusEvent.MotionButton && rawEvent.actionName == "BUTTON_RELEASE") return null
+
+        val sig = rawEvent.signature ?: return null
+
+        // 1. Recording mode captures ANY non-hover hardware event (KeyCode, ScanCode, ActionButton, ButtonState, Scroll, GenericAxis)
+        val recSlot = _state.value.recordingSlot
+        if (recSlot != null) {
+            saveRecordedSignature(recSlot, sig)
+            return null
+        }
+
+        // 2. Normal execution mode (only in Editor and NEVER while a TextField has focus)
+        if (!isEditorActive || isTextInputFocused) return null
+        if (rawEvent is RawStylusEvent.AxisScroll && rawEvent.toolType == MotionEvent.TOOL_TYPE_MOUSE) return null
+
+        // Match against user-recorded or default slot signatures first
+        val bindings = _state.value.bindings
+        for (slot in FocusPenGestureSlot.entries) {
+            val sb = bindings.bindingFor(slot)
+            if (sb.signature == sig) {
+                return FocusPenHardwareCommand.ExecuteMappedAction(sb.action)
+            }
+        }
+
+        // Out-of-the-box Android 14/15 & Xiaomi fallback matches (buttonState, actionButton, PageUp/Down, stylus keys)
+        val fallbackAction: FocusPenMappedAction? = when {
+            sig == StylusEventSignature("KEY", HardwareStylusBus.KEYCODE_STYLUS_BUTTON_PRIMARY) ||
+                sig == StylusEventSignature("ACTION_BTN", MotionEvent.BUTTON_STYLUS_PRIMARY) ||
+                sig == StylusEventSignature("BTN_STATE", MotionEvent.BUTTON_STYLUS_PRIMARY) ->
+                bindings.bindingFor(FocusPenGestureSlot.DOUBLE_TAP).action
+
+            sig == StylusEventSignature("KEY", HardwareStylusBus.KEYCODE_STYLUS_BUTTON_SECONDARY) ||
+                sig == StylusEventSignature("KEY", 314) ||
+                sig == StylusEventSignature("ACTION_BTN", MotionEvent.BUTTON_STYLUS_SECONDARY) ||
+                sig == StylusEventSignature("BTN_STATE", MotionEvent.BUTTON_STYLUS_SECONDARY) ->
+                bindings.bindingFor(FocusPenGestureSlot.PINCH).action
+
+            sig == StylusEventSignature("KEY", KeyEvent.KEYCODE_PAGE_UP) ||
+                (sig.kind == "VSCROLL" && sig.direction > 0) ->
+                bindings.bindingFor(FocusPenGestureSlot.SWIPE_UP).action
+
+            sig == StylusEventSignature("KEY", KeyEvent.KEYCODE_PAGE_DOWN) ||
+                (sig.kind == "VSCROLL" && sig.direction < 0) ->
+                bindings.bindingFor(FocusPenGestureSlot.SWIPE_DOWN).action
+
+            sig == StylusEventSignature("KEY", HardwareStylusBus.KEYCODE_STYLUS_BUTTON_TERTIARY) ||
+                sig == StylusEventSignature("KEY", HardwareStylusBus.KEYCODE_STYLUS_BUTTON_TAIL) ||
+                sig == StylusEventSignature("ACTION_BTN", MotionEvent.BUTTON_TERTIARY) ->
+                bindings.bindingFor(FocusPenGestureSlot.FOCUS_BUTTON).action
+
+            else -> null
+        }
+
+        return fallbackAction?.let { FocusPenHardwareCommand.ExecuteMappedAction(it) }
+    }
+
+    private fun saveRecordedSignature(slot: FocusPenGestureSlot, sig: StylusEventSignature) {
+        cancelCountdown()
+        val current = _state.value.bindings
+        val updatedSlot = current.bindingFor(slot).copy(signature = sig)
+        prefs.edit().putString("sig_${slot.name}", sig.encode()).apply()
+        _state.update {
+            it.copy(
+                recordingSlot = null,
+                recordingRemainingSec = 0,
+                bindings = current.copy(slots = current.slots + (slot to updatedSlot)),
+                statusHint = "✓ Salvat ${slot.labelRo} → ${sig.displayLabel()}",
+            )
+        }
+    }
+
+    private fun scheduleCountdownTick(remainingSec: Int) {
+        val r = Runnable {
+            val next = remainingSec - 1
+            if (next <= 0) {
+                cancelRecording("⏱ Timp expirat (5s). Dacă gestul a declanșat o acțiune HyperOS, dezactivează scurtătura din Setări Tabletă.")
+            } else {
+                _state.update {
+                    it.copy(
+                        recordingRemainingSec = next,
+                        statusHint = "🎙 Listening (${next}s) pentru „${it.recordingSlot?.labelRo ?: ""}”...",
+                    )
+                }
+                scheduleCountdownTick(next)
+            }
+        }
+        countdownRunnable = r
+        mainHandler.postDelayed(r, 1000L)
+    }
+
+    private fun cancelCountdown() {
+        countdownRunnable?.let { mainHandler.removeCallbacks(it) }
+        countdownRunnable = null
+    }
+
+    private fun loadBindings(): FocusPenGestureBindings {
+        val defaults = FocusPenGestureBindings.defaultSlots()
+        val loaded = LinkedHashMap<FocusPenGestureSlot, SlotBinding>()
+        for (slot in FocusPenGestureSlot.entries) {
+            val def = defaults.getValue(slot)
+            val sig = StylusEventSignature.decode(prefs.getString("sig_${slot.name}", null)) ?: def.signature
+            val act = runCatching {
+                FocusPenMappedAction.valueOf(prefs.getString("act_${slot.name}", def.action.name)!!)
+            }.getOrDefault(def.action)
+            loaded[slot] = SlotBinding(sig, act)
+        }
+        return FocusPenGestureBindings(loaded)
     }
 
     companion object {
@@ -124,114 +324,11 @@ class FocusPenGestureManager(context: Context) {
             KeyEvent.KEYCODE_STAR,
             KeyEvent.KEYCODE_POUND,
             KeyEvent.KEYCODE_AT,
-            KeyEvent.KEYCODE_VOLUME_UP,
-            KeyEvent.KEYCODE_VOLUME_DOWN,
-            KeyEvent.KEYCODE_VOLUME_MUTE,
             KeyEvent.KEYCODE_POWER,
             KeyEvent.KEYCODE_MENU -> true
             else -> keyCode in KeyEvent.KEYCODE_A..KeyEvent.KEYCODE_Z ||
                 keyCode in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9 ||
                 keyCode in KeyEvent.KEYCODE_NUMPAD_0..KeyEvent.KEYCODE_NUMPAD_9
-        }
-    }
-
-    fun handleActivityKeyEvent(event: KeyEvent, isTextInputFocused: Boolean = false): FocusPenHardwareCommand? {
-        if (isTextInputFocused) return null
-        val code = event.keyCode
-        if (isStandardKeyboardOrNavigationKey(code)) return null
-        if (event.action != KeyEvent.ACTION_DOWN) return null
-
-        val keyName = KeyEvent.keyCodeToString(code)
-        val recSlot = _state.value.recordingSlot
-        if (recSlot != null) {
-            appendLog("KeyEvent DOWN: code=$code ($keyName) src=${event.source}")
-            saveRecordedKeyCode(recSlot, code)
-            appendLog("✓ Salvat ${recSlot.labelRo} → KeyCode $code ($keyName)")
-            return null
-        }
-
-        val b = _state.value.bindings
-        val command = when (code) {
-            b.doubleTapKeyCode, KeyEvent.KEYCODE_STYLUS_BUTTON_PRIMARY ->
-                FocusPenHardwareCommand.ExecuteMappedAction(b.doubleTapAction)
-            b.swipeUpKeyCode, KeyEvent.KEYCODE_PAGE_UP ->
-                FocusPenHardwareCommand.BarrelSwipe(+1)
-            b.swipeDownKeyCode, KeyEvent.KEYCODE_PAGE_DOWN ->
-                FocusPenHardwareCommand.BarrelSwipe(-1)
-            b.pinchKeyCode, KeyEvent.KEYCODE_STYLUS_BUTTON_SECONDARY ->
-                FocusPenHardwareCommand.OpenRadialMenu
-            else -> null
-        }
-        if (command != null) {
-            appendLog("KeyEvent DOWN: code=$code ($keyName) src=${event.source}")
-        }
-        return command
-    }
-
-    fun handleGenericMotionEvent(event: MotionEvent): FocusPenHardwareCommand? {
-        if (event.actionMasked != MotionEvent.ACTION_SCROLL) return null
-        val vScroll = event.getAxisValue(MotionEvent.AXIS_VSCROLL)
-        val scroll = event.getAxisValue(MotionEvent.AXIS_SCROLL)
-        val delta = if (vScroll != 0f) vScroll else scroll
-        if (delta == 0f) return null
-
-        val toolType = event.getToolType(0)
-        appendLog("MotionScroll: vScroll=${"%.2f".format(vScroll)} scroll=${"%.2f".format(scroll)} tool=$toolType")
-
-        // Ignore mouse scroll (handled by canvas zoom); treat stylus/unknown scroll as barrel swipe!
-        if (toolType == MotionEvent.TOOL_TYPE_MOUSE) return null
-
-        val recSlot = _state.value.recordingSlot
-        if (recSlot == FocusPenGestureSlot.SWIPE_UP || recSlot == FocusPenGestureSlot.SWIPE_DOWN) {
-            _state.update { it.copy(recordingSlot = null) }
-            appendLog("✓ Detectat AXIS_VSCROLL (${if (delta > 0) "Sus" else "Jos"}) activ automat!")
-            return null
-        }
-        return FocusPenHardwareCommand.BarrelSwipe(if (delta > 0f) +1 else -1)
-    }
-
-    fun logStylusTelemetry(pressure: Float, tiltDeg: Float, rollDeg: Float, buttonState: Int) {
-        if (_state.value.recordingSlot != null && buttonState != 0) {
-            appendLog("Stylus btn=$buttonState P=${"%.3f".format(pressure)} T=${"%.1f".format(tiltDeg)}° R=${"%.1f".format(rollDeg)}°")
-        }
-    }
-
-    private fun saveRecordedKeyCode(slot: FocusPenGestureSlot, keyCode: Int) {
-        val current = _state.value.bindings
-        val updated = when (slot) {
-            FocusPenGestureSlot.DOUBLE_TAP -> {
-                prefs.edit().putInt("kc_double_tap", keyCode).apply()
-                current.copy(doubleTapKeyCode = keyCode)
-            }
-            FocusPenGestureSlot.SWIPE_UP -> {
-                prefs.edit().putInt("kc_swipe_up", keyCode).apply()
-                current.copy(swipeUpKeyCode = keyCode)
-            }
-            FocusPenGestureSlot.SWIPE_DOWN -> {
-                prefs.edit().putInt("kc_swipe_down", keyCode).apply()
-                current.copy(swipeDownKeyCode = keyCode)
-            }
-            FocusPenGestureSlot.PINCH -> {
-                prefs.edit().putInt("kc_pinch", keyCode).apply()
-                current.copy(pinchKeyCode = keyCode)
-            }
-        }
-        _state.update { it.copy(recordingSlot = null, bindings = updated) }
-    }
-
-    private fun loadBindings(): FocusPenGestureBindings = FocusPenGestureBindings(
-        doubleTapKeyCode = prefs.getInt("kc_double_tap", 311),
-        swipeUpKeyCode = prefs.getInt("kc_swipe_up", KeyEvent.KEYCODE_PAGE_UP),
-        swipeDownKeyCode = prefs.getInt("kc_swipe_down", KeyEvent.KEYCODE_PAGE_DOWN),
-        pinchKeyCode = prefs.getInt("kc_pinch", 314),
-        doubleTapAction = runCatching {
-            FocusPenMappedAction.valueOf(prefs.getString("action_double_tap", FocusPenMappedAction.TOGGLE_ERASER.name)!!)
-        }.getOrDefault(FocusPenMappedAction.TOGGLE_ERASER),
-    )
-
-    private fun appendLog(entry: String) {
-        _state.update { st ->
-            st.copy(rawEventLog = (listOf(entry) + st.rawEventLog).take(14))
         }
     }
 }

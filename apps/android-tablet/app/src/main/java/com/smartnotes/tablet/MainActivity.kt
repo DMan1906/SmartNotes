@@ -1,10 +1,14 @@
 package com.smartnotes.tablet
 
+import android.content.Intent
 import android.os.Bundle
 import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.widget.EditText
+import androidx.core.content.FileProvider
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.launch
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -56,7 +60,9 @@ import com.smartnotes.engine.model.ShapeType
 import com.smartnotes.engine.profile.WorkspaceCapability
 import com.smartnotes.engine.stylus.FingerInputMode
 import com.smartnotes.tablet.ink.FocusPenGestureManager
+import com.smartnotes.tablet.ink.HardwareStylusBus
 import com.smartnotes.tablet.ink.JetpackInkCanvasView
+import com.smartnotes.tablet.math.InkModelDownloadState
 import com.smartnotes.tablet.ui.AppScreen
 import com.smartnotes.tablet.ui.WorkspaceViewModel
 import com.smartnotes.tablet.ui.components.AiAssistantDialog
@@ -68,10 +74,12 @@ import com.smartnotes.tablet.ui.components.EnhancedColorPickerPanel
 import com.smartnotes.tablet.ui.components.FloatingMathResultChip
 import com.smartnotes.tablet.ui.components.HyperOsDiagnosticPanel
 import com.smartnotes.tablet.ui.components.InsertSmartPopover
+import com.smartnotes.tablet.ui.components.InsertTextBoxDialog
 import com.smartnotes.tablet.ui.components.LayersPanel
 import com.smartnotes.tablet.ui.components.MathLabelTransformBar
 import com.smartnotes.tablet.ui.components.MathNotesPlotDialog
 import com.smartnotes.tablet.ui.components.NotebookSidebar
+import com.smartnotes.tablet.ui.components.OcrModelDownloadingBadge
 import com.smartnotes.tablet.ui.components.PerformanceHudBadge
 import com.smartnotes.tablet.ui.components.PrecisionGuidesPopover
 import com.smartnotes.tablet.ui.components.ProSideQuickSliders
@@ -101,39 +109,129 @@ class MainActivity : ComponentActivity() {
             return super.dispatchKeyEvent(event)
         }
 
-        val wasRecording = viewModel.focusPenGestureManager.state.value.recordingSlot != null
-        val isEditorActive = viewModel.uiState.value.currentScreen == AppScreen.EDITOR
-        if (!wasRecording && !isEditorActive) {
-            return super.dispatchKeyEvent(event)
-        }
-
-        val cmd = viewModel.focusPenGestureManager.handleActivityKeyEvent(event, isTextInputFocused = false)
-        if (wasRecording && event.action == KeyEvent.ACTION_DOWN) {
-            window.decorView.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-            return true
-        }
-        if (cmd != null) {
-            viewModel.executeFocusPenHardwareCommand(cmd)
-            if (viewModel.uiState.value.penSettings.hapticsEnabled) {
+        val rawKey = HardwareStylusBus.inspectKeyEvent(event)
+        if (rawKey != null) {
+            val wasRecording = viewModel.focusPenGestureManager.state.value.recordingSlot != null
+            val isEditorActive = viewModel.uiState.value.currentScreen == AppScreen.EDITOR &&
+                !viewModel.uiState.value.showSettingsDialog
+            val cmd = viewModel.focusPenGestureManager.processRawEvent(
+                rawEvent = rawKey,
+                isTextInputFocused = false,
+                isEditorActive = isEditorActive,
+            )
+            if (wasRecording && event.action == KeyEvent.ACTION_DOWN) {
                 window.decorView.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                return true
             }
-            return true
+            if (cmd != null) {
+                viewModel.executeFocusPenHardwareCommand(cmd)
+                if (viewModel.uiState.value.penSettings.hapticsEnabled) {
+                    window.decorView.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                }
+                return true
+            }
         }
         return super.dispatchKeyEvent(event)
     }
 
-    override fun onGenericMotionEvent(event: MotionEvent): Boolean {
-        val cmd = viewModel.focusPenGestureManager.handleGenericMotionEvent(event)
-        if (cmd != null) {
-            viewModel.executeFocusPenHardwareCommand(cmd)
-            return true
+    override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
+        val rawEvents = HardwareStylusBus.inspectGenericMotionEvent(ev)
+        if (rawEvents.isNotEmpty()) {
+            val isTextFocused = viewModel.isTextInputFocused || currentFocus is EditText
+            val isEditorActive = viewModel.uiState.value.currentScreen == AppScreen.EDITOR &&
+                !viewModel.uiState.value.showSettingsDialog
+            for (raw in rawEvents) {
+                if (raw.isHoverOnly) continue
+                val wasRecording = viewModel.focusPenGestureManager.state.value.recordingSlot != null
+                val cmd = viewModel.focusPenGestureManager.processRawEvent(
+                    rawEvent = raw,
+                    isTextInputFocused = isTextFocused,
+                    isEditorActive = isEditorActive,
+                )
+                if (wasRecording) {
+                    window.decorView.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                    return true
+                }
+                if (cmd != null) {
+                    viewModel.executeFocusPenHardwareCommand(cmd)
+                    if (viewModel.uiState.value.penSettings.hapticsEnabled) {
+                        window.decorView.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                    }
+                    return true
+                }
+            }
         }
-        return super.onGenericMotionEvent(event)
+        return super.dispatchGenericMotionEvent(ev)
+    }
+
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        val rawEvents = HardwareStylusBus.inspectTouchEvent(ev)
+        if (rawEvents.isNotEmpty()) {
+            val isTextFocused = viewModel.isTextInputFocused || currentFocus is EditText
+            val isEditorActive = viewModel.uiState.value.currentScreen == AppScreen.EDITOR &&
+                !viewModel.uiState.value.showSettingsDialog
+            for (raw in rawEvents) {
+                val wasRecording = viewModel.focusPenGestureManager.state.value.recordingSlot != null
+                val cmd = viewModel.focusPenGestureManager.processRawEvent(
+                    rawEvent = raw,
+                    isTextInputFocused = isTextFocused,
+                    isEditorActive = isEditorActive,
+                )
+                if (wasRecording) {
+                    window.decorView.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                } else if (cmd != null) {
+                    viewModel.executeFocusPenHardwareCommand(cmd)
+                }
+            }
+        }
+        return super.dispatchTouchEvent(ev)
+    }
+
+    override fun onPause() {
+        super.onPause()
+        viewModel.flushPendingStateOnLifecyclePause()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        viewModel.flushPendingStateOnLifecyclePause()
+    }
+
+    override fun onDestroy() {
+        HardwareStylusBus.stopMonitoringInputDevices()
+        super.onDestroy()
+    }
+
+    private fun shareExportedDocumentPng() {
+        lifecycleScope.launch {
+            viewModel.exportCurrentDocumentPng()
+                .onSuccess { file ->
+                    runCatching {
+                        val uri = FileProvider.getUriForFile(
+                            this@MainActivity,
+                            "${packageName}.fileprovider",
+                            file,
+                        )
+                        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                            type = "image/png"
+                            putExtra(Intent.EXTRA_STREAM, uri)
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }
+                        startActivity(Intent.createChooser(shareIntent, "Partajează documentul"))
+                    }.onFailure { err ->
+                        viewModel.showTransientHud("Eroare partajare: ${err.message ?: "necunoscută"}")
+                    }
+                }
+                .onFailure { err ->
+                    viewModel.showTransientHud("Eroare export PNG: ${err.message ?: "necunoscută"}")
+                }
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+        HardwareStylusBus.startMonitoringInputDevices(this)
         setContent {
             val state by viewModel.uiState.collectAsState()
 
@@ -195,6 +293,7 @@ class MainActivity : ComponentActivity() {
                     AppScreen.EDITOR -> SmartNotesEditorScreen(
                         viewModel = viewModel,
                         onLaunchImportPicker = launchImport,
+                        onExportShareDocument = ::shareExportedDocumentPng,
                     )
                 }
 
@@ -217,6 +316,7 @@ class MainActivity : ComponentActivity() {
                         onTogglePerfHud = viewModel::setShowPerfHud,
                         onUpdateSyncUrl = viewModel::setSyncBackendUrl,
                         onToggleDarkMode = viewModel::toggleDarkMode,
+                        onTextInputFocusChanged = viewModel::setTextInputFocused,
                         onDismiss = viewModel::toggleSettingsDialog,
                     )
                 }
@@ -237,6 +337,7 @@ class MainActivity : ComponentActivity() {
 private fun SmartNotesEditorScreen(
     viewModel: WorkspaceViewModel,
     onLaunchImportPicker: () -> Unit,
+    onExportShareDocument: () -> Unit,
 ) {
     val state by viewModel.uiState.collectAsState()
     val profile = state.toolProfile
@@ -273,7 +374,7 @@ private fun SmartNotesEditorScreen(
                 onToggleInsertSmart = viewModel::toggleInsertSmartPopover,
                 onTogglePrecisionOrShare = {
                     if (state.mode == DocumentMode.NOTEBOOK) {
-                        viewModel.showTransientHud("Export pregătit (${state.pages.size} pag.)")
+                        onExportShareDocument()
                     } else {
                         viewModel.togglePrecisionPopover()
                     }
@@ -303,8 +404,10 @@ private fun SmartNotesEditorScreen(
                         onSmartTapeLongPressed = viewModel::showSmartTapeContextMenu,
                         onSmartTapeDeletedByEraser = viewModel::deleteSmartTape,
                         onMathLabelSelected = viewModel::selectMathLabel,
-                        onMathLabelTransformed = viewModel::updateMathLabel,
+                        onMathLabelTransformed = viewModel::updateMathLabelLive,
+                        onMathLabelTransformFinished = viewModel::commitMathLabelTransform,
                         onMathLabelDeletedByEraser = viewModel::deleteMathLabel,
+                        onTextToolEmptyTap = { wx, wy -> viewModel.openInsertTextDialog(wx, wy) },
                         onAiCardSelected = viewModel::selectAiCard,
                         onAiCardTransformed = viewModel::updateAiCardLive,
                         onAiCardTransformFinished = viewModel::commitAiCardTransform,
@@ -431,7 +534,7 @@ private fun SmartNotesEditorScreen(
                         onQuickColorTap = viewModel::selectColor,
                         onQuickColorLongPress = viewModel::saveActiveColorToQuickSlot,
                         onToggleColorWheel = viewModel::toggleColorPicker,
-                        onInsertText = { viewModel.selectBrush(BrushTool.TEXT_TOOL) },
+                        onInsertText = { viewModel.openInsertTextDialog() },
                         onInsertShape = { viewModel.insertVectorShape(ShapeType.RECTANGLE, viewportWidthPx, viewportHeightPx) },
                         onToggleAutoMinimise = viewModel::toggleAutoMinimiseDock,
                         onToggleDrawWithFingers = viewModel::toggleDrawWithFingers,
@@ -561,6 +664,17 @@ private fun SmartNotesEditorScreen(
                 )
             }
 
+            // 7d-bis. Discreet indicator while ML Kit Math OCR offline model is downloading (no silent failure)
+            if (state.mathOcrModelState == InkModelDownloadState.DOWNLOADING) {
+                OcrModelDownloadingBadge(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .displayCutoutPadding()
+                        .then(if (state.isFocusMode) Modifier.statusBarsPadding() else Modifier)
+                        .padding(top = 14.dp, end = 14.dp),
+                )
+            }
+
             // 7d. Focus Pen Pro Transient 1s Gesture HUD Pill
             state.hudToastText?.let { hudText ->
                 TransientGestureHudPill(
@@ -635,7 +749,7 @@ private fun SmartNotesEditorScreen(
                     profile = profile,
                     isAudioRecording = state.isAudioRecording,
                     sceneCount = state.scenes.size,
-                    onInsertText = { viewModel.selectBrush(BrushTool.TEXT_TOOL) },
+                    onInsertText = { viewModel.openInsertTextDialog() },
                     onInsertShape = { st -> viewModel.insertVectorShape(st, viewportWidthPx, viewportHeightPx) },
                     onImportFile = onLaunchImportPicker,
                     onOpenMath = { viewModel.openMathDialogWithExpression("") },
@@ -768,6 +882,13 @@ private fun SmartNotesEditorScreen(
             },
             onJumpToDeepLink = { ref -> viewModel.jumpToSpatialDeepLink(ref, viewportWidthPx, viewportHeightPx) },
             onDismiss = viewModel::toggleAiDialog,
+        )
+    }
+
+    if (state.showInsertTextDialog) {
+        InsertTextBoxDialog(
+            onConfirm = { text -> viewModel.insertTextBoxOnCanvas(text, viewportWidthPx, viewportHeightPx) },
+            onDismiss = viewModel::dismissInsertTextDialog,
         )
     }
 

@@ -104,7 +104,9 @@ class JetpackInkCanvasView(
     private val onSmartTapeDeletedByEraser: (String) -> Unit = {},
     private val onMathLabelSelected: (String?) -> Unit = {},
     private val onMathLabelTransformed: (CanvasTextLabelEntity) -> Unit = {},
+    private val onMathLabelTransformFinished: (CanvasTextLabelEntity, CanvasTextLabelEntity) -> Unit = { _, _ -> },
     private val onMathLabelDeletedByEraser: (String) -> Unit = {},
+    private val onTextToolEmptyTap: (Float, Float) -> Unit = { _, _ -> },
     private val onAiCardSelected: (String?) -> Unit = {},
     private val onAiCardTransformed: (PinnedAiNoteCard) -> Unit = {},
     private val onAiCardTransformFinished: (PinnedAiNoteCard, PinnedAiNoteCard) -> Unit = { _, _ -> },
@@ -152,6 +154,7 @@ class JetpackInkCanvasView(
     private enum class LabelTransformOp { NONE, MOVE, RESIZE, ROTATE }
     private var activeLabelOp: LabelTransformOp = LabelTransformOp.NONE
     private var activeLabelSnapshot: CanvasTextLabelEntity? = null
+    private var latestLabelDuringDrag: CanvasTextLabelEntity? = null
     private var labelDragStartWorldX: Float = 0f
     private var labelDragStartWorldY: Float = 0f
 
@@ -612,7 +615,7 @@ class JetpackInkCanvasView(
         val (wx, wy) = viewportController.screenToWorld(event.x, event.y)
         when (event.actionMasked) {
             MotionEvent.ACTION_MOVE -> {
-                val updated = when (activeLabelOp) {
+                var updated = when (activeLabelOp) {
                     LabelTransformOp.MOVE -> snap.copy(
                         worldX = snap.worldX + (wx - labelDragStartWorldX),
                         worldY = snap.worldY + (wy - labelDragStartWorldY),
@@ -631,11 +634,30 @@ class JetpackInkCanvasView(
                     }
                     LabelTransformOp.NONE -> snap
                 }
+                if (documentMode == DocumentMode.NOTEBOOK) {
+                    val pageBounds = NotebookPageLayout.pageBounds(notebookPages, updated.pageIndex)
+                        ?: NotebookPageLayout.allPageBounds(notebookPages).firstOrNull()?.second
+                    if (pageBounds != null) {
+                        val curBox = updated.worldBoundingBox()
+                        val clamped = NotebookPageLayout.computeSafePlacementBounds(curBox, pageBounds, padding = 12f)
+                        val baselineOffset = updated.worldY - curBox.minY
+                        updated = updated.copy(
+                            worldX = clamped.minX + 6f,
+                            worldY = clamped.minY + baselineOffset,
+                        )
+                    }
+                }
+                latestLabelDuringDrag = updated
                 onMathLabelTransformed(updated)
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                val finalState = latestLabelDuringDrag
+                if (finalState != null && finalState != snap) {
+                    onMathLabelTransformFinished(snap, finalState)
+                }
                 activeLabelOp = LabelTransformOp.NONE
                 activeLabelSnapshot = null
+                latestLabelDuringDrag = null
                 touchMode = TouchMode.NONE
             }
         }
@@ -678,12 +700,38 @@ class JetpackInkCanvasView(
         }
 
         when (event.actionMasked) {
-            MotionEvent.ACTION_DOWN -> onDrawStart(pointerId, sx, sy, 0.65f, 0f, 0f, event.eventTime)
+            MotionEvent.ACTION_DOWN -> onDrawStart(
+                pointerId,
+                sx,
+                sy,
+                event.getPressure(pointerIdx).takeIf { it > 0.05f } ?: 0.65f,
+                event.getAxisValue(MotionEvent.AXIS_TILT, pointerIdx),
+                event.getAxisValue(MotionEvent.AXIS_ORIENTATION, pointerIdx),
+                event.eventTime,
+            )
             MotionEvent.ACTION_MOVE -> if (activeStrokePointerId == pointerId) {
                 for (h in 0 until event.historySize) {
-                    onDrawMove(event.getHistoricalX(pointerIdx, h), event.getHistoricalY(pointerIdx, h), 0.65f, 0f, 0f, event.getHistoricalEventTime(h), null, null)
+                    onDrawMove(
+                        event.getHistoricalX(pointerIdx, h),
+                        event.getHistoricalY(pointerIdx, h),
+                        event.getHistoricalPressure(pointerIdx, h).takeIf { it > 0.05f } ?: 0.65f,
+                        event.getHistoricalAxisValue(MotionEvent.AXIS_TILT, pointerIdx, h),
+                        event.getHistoricalAxisValue(MotionEvent.AXIS_ORIENTATION, pointerIdx, h),
+                        event.getHistoricalEventTime(h),
+                        null,
+                        null,
+                    )
                 }
-                onDrawMove(sx, sy, 0.65f, 0f, 0f, event.eventTime, null, null)
+                onDrawMove(
+                    sx,
+                    sy,
+                    event.getPressure(pointerIdx).takeIf { it > 0.05f } ?: 0.65f,
+                    event.getAxisValue(MotionEvent.AXIS_TILT, pointerIdx),
+                    event.getAxisValue(MotionEvent.AXIS_ORIENTATION, pointerIdx),
+                    event.eventTime,
+                    null,
+                    null,
+                )
             }
             MotionEvent.ACTION_UP -> if (activeStrokePointerId == pointerId) onDrawEnd(sx, sy, event.eventTime)
             MotionEvent.ACTION_CANCEL -> { cancelActiveStroke(); touchMode = TouchMode.NONE }
@@ -814,7 +862,15 @@ class JetpackInkCanvasView(
                 val hitLabel = findMathLabelAtScreen(screenX, screenY)
                 cancelActiveStroke(); touchMode = TouchMode.NONE
                 onAiCardSelected(null)
-                onMathLabelSelected(hitLabel?.id)
+                if (hitLabel != null) {
+                    onMathLabelSelected(hitLabel.id)
+                } else {
+                    onMathLabelSelected(null)
+                    if (activeBrushPreset.tool == BrushTool.TEXT_TOOL) {
+                        val (wx, wy) = viewportController.screenToWorld(screenX, screenY)
+                        onTextToolEmptyTap(wx, wy)
+                    }
+                }
                 return
             }
             if (documentMode == DocumentMode.NOTEBOOK) {
@@ -1032,6 +1088,7 @@ class JetpackInkCanvasView(
         multiTapTotalMovementPx = 0f
         activeLabelOp = LabelTransformOp.NONE
         activeLabelSnapshot = null
+        latestLabelDuringDrag = null
         activeAiCardOp = AiCardTransformOp.NONE
         activeAiCardSnapshot = null
         latestAiCardDuringDrag = null
@@ -1191,8 +1248,45 @@ class JetpackInkCanvasView(
             }
         }
 
-        if (activeBrushPreset.tool == BrushTool.LIQUIFY_TOOL || activeBrushPreset.tool == BrushTool.FLOOD_FILL) {
+        if (activeBrushPreset.tool == BrushTool.LIQUIFY_TOOL || activeBrushPreset.tool == BrushTool.FLOOD_FILL || activeBrushPreset.tool == BrushTool.TEXT_TOOL) {
+            if (activeBrushPreset.tool == BrushTool.LIQUIFY_TOOL) {
+                renderView.clearPathCache()
+            }
             cancelActiveStroke()
+            return
+        }
+
+        if (activeBrushPreset.tool == BrushTool.GRADIENT_TOOL && finalPoints.size >= 2) {
+            val p0 = finalPoints.first()
+            val p1 = finalPoints.last()
+            val steps = 18
+            val gradPts = (0..steps).map { idx ->
+                val t = idx.toFloat() / steps.toFloat()
+                StrokePoint(
+                    x = p0.x + (p1.x - p0.x) * t,
+                    y = p0.y + (p1.y - p0.y) * t,
+                    p = (1f - t * 0.75f).coerceIn(0.15f, 1f),
+                    tilt = 0f,
+                    rot = 0f,
+                    dt = idx * 8L,
+                )
+            }
+            val gradStroke = VectorStroke(
+                strokeId = "grad_${UUID.randomUUID().toString().take(10)}",
+                layerId = activeLayerId,
+                tool = BrushTool.AIRBRUSH,
+                color = activeColorHex,
+                baseWidth = (activeToolConfig.thickness * 3.5f).coerceIn(28f, 120f),
+                blendMode = BlendModeType.NORMAL,
+                createdAt = activeStrokeStartMs,
+                bbox = BoundingBox.fromPoints(gradPts),
+                points = gradPts,
+                pageIndex = activeStrokePageIndex,
+                shapeType = ShapeType.FREEHAND,
+                brushParams = activeToolConfig.params.copy(softness = 0.92f, flow = 0.55f, spacing = 0.14f),
+            )
+            cancelActiveStroke()
+            onStrokeCommitted(gradStroke)
             return
         }
 
@@ -1294,6 +1388,7 @@ private class UnifiedCanvasRenderView(
     private val gpuGridShader = EndlessGridShaderRenderer()
     private val proRenderer = ProStrokeRenderer()
     private val reusableRect = RectF()
+    private val frenchCurvePath = Path()
     private val layerSavePaint = Paint()
     private val guideOverlayPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
@@ -1756,6 +1851,7 @@ private class UnifiedCanvasRenderView(
             safeZoom = safeZoom,
             measurementUnit = precisionGuides.measurementUnit,
             scaleFactor = precisionGuides.scaleFactor,
+            isDarkCanvas = isDarkMode,
         )
 
     private fun drawProStudioGuidesWorld(canvas: Canvas, visibleWorld: BoundingBox, safeZoom: Float): Int {
@@ -1809,6 +1905,15 @@ private class UnifiedCanvasRenderView(
             val r = 160f * invZ
             reusableRect.set(-r, -r, r, r)
             canvas.drawArc(reusableRect, 180f, 180f, false, guideOverlayPaint)
+            calls++
+        }
+        if (precisionGuides.frenchCurveVisible) {
+            guideOverlayPaint.strokeWidth = 1.8f * invZ
+            val s = 140f * invZ
+            frenchCurvePath.reset()
+            frenchCurvePath.moveTo(-s * 1.4f, s * 0.6f)
+            frenchCurvePath.cubicTo(-s * 0.6f, -s * 1.3f, s * 0.4f, s * 1.1f, s * 1.4f, -s * 0.5f)
+            canvas.drawPath(frenchCurvePath, guideOverlayPaint)
             calls++
         }
         return calls
@@ -1906,6 +2011,7 @@ private class UnifiedCanvasRenderView(
                 layerBlendMode = if (needsLayerSave) BlendModeType.NORMAL else layer.blendMode,
                 measurementUnit = precisionGuides.measurementUnit,
                 scaleFactor = precisionGuides.scaleFactor,
+                isDarkCanvas = isDarkMode,
             )
         }
         if (saveCount >= 0) {

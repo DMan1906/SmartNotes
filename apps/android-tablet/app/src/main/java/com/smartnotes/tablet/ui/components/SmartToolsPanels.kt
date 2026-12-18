@@ -48,6 +48,7 @@ import androidx.compose.ui.window.Dialog
 import com.smartnotes.engine.ai.PinnedAiNoteCard
 import com.smartnotes.engine.ai.SpatialSourceRef
 import com.smartnotes.engine.math.OfflineMathEvaluator
+import com.smartnotes.engine.model.BoundingBox
 import com.smartnotes.engine.smart.SmartTapeBlock
 import com.smartnotes.tablet.ink.CanvasPerfMetrics
 import com.smartnotes.tablet.math.InkModelDownloadState
@@ -242,6 +243,85 @@ fun EditAiCardDialog(
 }
 
 /**
+ * Discreet badge shown while ML Kit Digital Ink offline model is downloading so OCR never fails silently.
+ */
+@Composable
+fun OcrModelDownloadingBadge(
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        modifier = modifier.border(1.dp, Color(0xFF38BDF8).copy(alpha = 0.6f), RoundedCornerShape(14.dp)),
+        shape = RoundedCornerShape(14.dp),
+        color = Color(0xEB161822),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = "⏳ Se descarcă modelul Math OCR offline...",
+                color = Color(0xFF38BDF8),
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Medium,
+            )
+        }
+    }
+}
+
+/**
+ * Clean modal dialog for inserting or editing a Text Box on canvas.
+ */
+@Composable
+fun InsertTextBoxDialog(
+    initialText: String = "",
+    onConfirm: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var textInput by remember(initialText) { mutableStateOf(initialText) }
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .windowInsetsPadding(WindowInsets.safeDrawing)
+                .border(1.dp, ElectricViolet.copy(alpha = 0.5f), RoundedCornerShape(20.dp)),
+            shape = RoundedCornerShape(20.dp),
+            color = Color(0xFF161822),
+        ) {
+            Column(
+                modifier = Modifier.padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text("Inserează Text pe Canvas", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                OutlinedTextField(
+                    value = textInput,
+                    onValueChange = { textInput = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    minLines = 2,
+                    label = { Text("Text") },
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    TextButton(onClick = onDismiss) { Text("Anulează") }
+                    Button(
+                        onClick = {
+                            val clean = textInput.trim()
+                            if (clean.isNotEmpty()) onConfirm(clean)
+                            onDismiss()
+                        },
+                        enabled = textInput.isNotBlank(),
+                        colors = ButtonDefaults.buttonColors(containerColor = ElectricViolet),
+                    ) { Text("Inserează") }
+                }
+            }
+        }
+    }
+}
+
+/**
  * Bug 3 Mode 1: Floating Auto-Detected '=' Math Result Chip shown right next to handwritten '='.
  */
 data class FloatingMathSuggestion(
@@ -250,6 +330,7 @@ data class FloatingMathSuggestion(
     val isPlotCandidate: Boolean = false,
     val worldAnchorX: Float,
     val worldAnchorY: Float,
+    val equationBounds: BoundingBox? = null,
     val errorHint: String? = null,
 )
 

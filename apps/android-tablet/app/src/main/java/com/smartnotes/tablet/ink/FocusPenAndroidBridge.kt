@@ -43,9 +43,9 @@ class FocusPenAndroidBridge(
             else -> return emptyList()
         }
 
-        // Dispatch historical 120Hz/240Hz batched stylus samples first for silky smooth curves
+        // Dispatch ALL historical 120Hz/240Hz batched samples first (stylus, eraser, or finger) for silky continuous curves
         val emitted = mutableListOf<PenAction>()
-        if (phase == PointerPhase.MOVE && kind == PointerKind.STYLUS && event.historySize > 0) {
+        if (phase == PointerPhase.MOVE && event.historySize > 0) {
             for (h in 0 until event.historySize) {
                 emitted += controller.processPointer(
                     RawPenPacket(
@@ -56,7 +56,7 @@ class FocusPenAndroidBridge(
                         y = event.getHistoricalY(idx, h),
                         rawPressure = event.getHistoricalPressure(idx, h),
                         tiltRadians = event.getHistoricalAxisValue(MotionEvent.AXIS_TILT, idx, h),
-                        orientationRadians = event.getHistoricalOrientation(idx, h),
+                        orientationRadians = event.getHistoricalAxisValue(MotionEvent.AXIS_ORIENTATION, idx, h),
                         timestampMs = event.getHistoricalEventTime(h),
                         pointerCount = event.pointerCount,
                         primaryStylusButtonPressed = (event.buttonState and MotionEvent.BUTTON_STYLUS_PRIMARY) != 0,

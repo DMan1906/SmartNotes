@@ -455,8 +455,19 @@ object OfflineMathEvaluator {
 
     private val PURE_WORD_RE = Regex("""^[a-zA-Z_\s]+$""")
     private val HAS_DIGIT_RE = Regex("""\d""")
-    private val HAS_MATH_OP_RE = Regex("""[+\-*/×÷^%²³]|(?:\b(?:sqrt|sin|cos|tan|log|ln|abs)\s*\()|(?:->|\bto\b|\bin\b)""", RegexOption.IGNORE_CASE)
+    private val HAS_MATH_OP_RE = Regex("""[+\-*/×÷^%²³()]|(?:\b(?:sqrt|sin|cos|tan|log|ln|abs)\s*\()|(?:->|\bto\b|\bin\b)""", RegexOption.IGNORE_CASE)
     private val IDENT_RE = Regex("""[a-zA-Z_]\w*""")
+
+    /**
+     * Checks if ML Kit OCR recognized text ends with '=' (OCR-assisted trigger even when '='
+     * was written quickly or in a single stroke), returning the clean expression candidate.
+     */
+    fun extractOcrTrailingEqualsExpression(rawOcrText: String): String? {
+        val trimmed = rawOcrText.trim()
+        if (!trimmed.endsWith("=")) return null
+        val lhs = trimmed.removeSuffix("=").trim()
+        return lhs.takeIf { it.isNotEmpty() }
+    }
 
     /**
      * Strict validation for auto-triggered Math Notes (handwritten '=' detection):
@@ -547,19 +558,19 @@ object EqualsSignDetector {
         if (s1.strokeId == s2.strokeId) return null
 
         // Both bars of '=' should be drawn sequentially within a reasonable handwriting window
-        if (s1.createdAt > 0L && s2.createdAt > 0L && abs(s2.createdAt - s1.createdAt) > 4000L) {
+        if (s1.createdAt > 0L && s2.createdAt > 0L && abs(s2.createdAt - s1.createdAt) > 5500L) {
             return null
         }
 
         val m1 = measureHorizontalBar(s1) ?: return null
         val m2 = measureHorizontalBar(s2) ?: return null
 
-        // Nearly parallel (angle difference < 16°)
-        if (abs(m1.angleDeg - m2.angleDeg) > 16f) return null
+        // Nearly parallel (angle difference <= 26°)
+        if (abs(m1.angleDeg - m2.angleDeg) > 26f) return null
 
-        // Similar lengths (0.55 <= len1/len2 <= 1.80)
+        // Similar lengths (0.35 <= len1/len2 <= 2.80)
         val lenRatio = m1.length / m2.length.coerceAtLeast(1f)
-        if (lenRatio < 0.55f || lenRatio > 1.80f) return null
+        if (lenRatio < 0.35f || lenRatio > 2.80f) return null
 
         val w1 = s1.bbox.width.coerceAtLeast(1f)
         val w2 = s2.bbox.width.coerceAtLeast(1f)
@@ -567,51 +578,89 @@ object EqualsSignDetector {
         val avgW = (w1 + w2) * 0.5f
         val xOverlap = minOf(s1.bbox.maxX, s2.bbox.maxX) - maxOf(s1.bbox.minX, s2.bbox.minX)
 
-        // Strict X overlap > 60%
-        if (xOverlap <= maxW * 0.60f) return null
+        // X overlap >= 40%
+        if (xOverlap < maxW * 0.40f) return null
 
         // Must be clearly separated vertically and NEVER intersect each other
         val (topBar, bottomBar) = if (s1.bbox.centerY <= s2.bbox.centerY) s1 to s2 else s2 to s1
-        if (bottomBar.bbox.minY < topBar.bbox.maxY - 2f) return null
+        if (bottomBar.bbox.minY < topBar.bbox.maxY - 4f) return null
         if (strokesIntersect(s1, s2)) return null
 
         val yGap = abs(s1.bbox.centerY - s2.bbox.centerY)
-        if (yGap < maxOf(4f, avgW * 0.14f) || yGap > avgW * 0.95f) return null
+        if (yGap < maxOf(3f, avgW * 0.08f) || yGap > maxOf(avgW * 1.45f, 44f)) return null
 
         val eqBox = s1.bbox.union(s2.bbox)
 
-        // Reject if a nearby prior vertical stem or curved loop touches/intersects the bars (e.g. E, F, f, t, e)
-        val checkZone = eqBox.expandBy(avgW * 0.25f)
+        // Reject if a nearby prior vertical stem or curved loop actually touches/intersects the bars (e.g. E, F, f, t, e)
+        val checkZone = eqBox.expandBy(avgW * 0.20f)
         val priorStrokes = strokes.dropLast(2).takeLast(6)
         for (prior in priorStrokes) {
             if (!prior.bbox.intersects(checkZone)) continue
-            val isStemOrLoop = prior.bbox.height >= eqBox.height * 0.75f ||
-                strokesIntersect(prior, s1) ||
-                strokesIntersect(prior, s2)
-            if (isStemOrLoop) return null
+            val intersectsEitherBar = strokesIntersect(prior, s1) || strokesIntersect(prior, s2)
+            val overlapsLeftStem = prior.bbox.height >= eqBox.height * 1.15f &&
+                prior.bbox.minX <= eqBox.minX + avgW * 0.35f &&
+                prior.bbox.maxX >= eqBox.minX - avgW * 0.25f &&
+                prior.bbox.minY <= eqBox.minY + 4f &&
+                prior.bbox.maxY >= eqBox.maxY - 4f
+            if (intersectsEitherBar || overlapsLeftStem) return null
         }
 
-        val bandHalfH = maxOf(eqBox.height * 2.6f, 65f)
+        // Adaptive vertical row-grouping height based on average handwriting height on the same line
+        val nearbySameLine = strokes.dropLast(2).filter {
+            it.bbox.maxX <= eqBox.maxX + 20f &&
+                it.bbox.minX >= eqBox.minX - 1100f &&
+                abs(it.bbox.centerY - eqBox.centerY) <= maxOf(eqBox.height * 4f, 120f)
+        }
+        val avgStrokeHeight = if (nearbySameLine.isNotEmpty()) {
+            nearbySameLine.map { it.bbox.height }.average().toFloat().coerceIn(20f, 160f)
+        } else {
+            48f
+        }
+        val bandHalfH = maxOf(eqBox.height * 2.8f, avgStrokeHeight * 1.65f, 72f)
         val eqRegion = BoundingBox(
-            minX = eqBox.minX - 900f,
+            minX = eqBox.minX - 1100f,
             minY = eqBox.centerY - bandHalfH,
-            maxX = eqBox.minX - 4f,
+            maxX = eqBox.minX + 6f,
             maxY = eqBox.centerY + bandHalfH,
         )
         return DetectedEquals(
             equalsBounds = eqBox,
             equationRegionBounds = eqRegion,
-            resultAnchorX = eqBox.maxX + 18f,
+            resultAnchorX = eqBox.maxX + 12f,
             resultAnchorY = eqBox.centerY,
             equalsStrokeIds = setOf(s1.strokeId, s2.strokeId),
         )
+    }
+
+    /**
+     * Collects strokes belonging to the same handwritten row as [anchorStroke] using adaptive vertical tolerance
+     * based on the average stroke height on that line (used for OCR trailing-'=' fallback).
+     */
+    fun collectSameRowStrokes(
+        allStrokes: List<VectorStroke>,
+        anchorStroke: VectorStroke,
+    ): List<VectorStroke> {
+        if (allStrokes.isEmpty()) return emptyList()
+        val aBox = anchorStroke.bbox
+        val coarse = allStrokes.filter { s ->
+            s.pageIndex == anchorStroke.pageIndex &&
+                s.bbox.minX <= aBox.maxX + 24f &&
+                s.bbox.maxX >= aBox.minX - 1100f &&
+                abs(s.bbox.centerY - aBox.centerY) <= 130f
+        }
+        if (coarse.isEmpty()) return emptyList()
+        val avgH = coarse.map { it.bbox.height }.average().toFloat().coerceIn(22f, 150f)
+        val bandHalfH = maxOf(aBox.height * 2.4f, avgH * 1.65f, 70f)
+        return coarse.filter { s ->
+            abs(s.bbox.centerY - aBox.centerY) <= bandHalfH
+        }.sortedBy { it.bbox.minX }
     }
 
     private fun measureHorizontalBar(stroke: VectorStroke): BarMetrics? {
         val b = stroke.bbox
         val w = b.width
         val h = b.height.coerceAtLeast(1f)
-        if (w !in 12f..140f || (w / h) < 2.2f) return null
+        if (w !in 10f..180f || (w / h) < 1.65f) return null
 
         val pts = stroke.points
         if (pts.size < 2) return null
@@ -625,17 +674,17 @@ object EqualsSignDetector {
             dy = -dy
         }
         val chordLen = hypot(dx, dy)
-        if (chordLen < 12f) return null
+        if (chordLen < 10f) return null
 
         val angleDeg = Math.toDegrees(atan2(dy.toDouble(), dx.toDouble())).toFloat()
-        if (abs(angleDeg) >= 18f) return null
+        if (abs(angleDeg) >= 28f) return null
 
         // Straightness check: rejects curved letters/loops like 'e', 'c', 's'
         var arcLen = 0f
         for (i in 1 until pts.size) {
             arcLen += hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y)
         }
-        if (arcLen <= 0f || (chordLen / arcLen) < 0.85f) return null
+        if (arcLen <= 0f || (chordLen / arcLen) < 0.78f) return null
 
         return BarMetrics(length = chordLen, angleDeg = angleDeg)
     }

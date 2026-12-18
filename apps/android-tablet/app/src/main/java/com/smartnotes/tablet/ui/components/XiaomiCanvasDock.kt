@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -112,15 +113,17 @@ fun ProStudioTopBar(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        // Back button
+        // Back button (48dp-friendly touch target)
         Box(
             modifier = Modifier
+                .defaultMinSize(minWidth = 44.dp, minHeight = 40.dp)
                 .clip(RoundedCornerShape(10.dp))
                 .background(Color.White.copy(alpha = 0.08f))
                 .clickable(onClick = onBackToLibrary)
                 .padding(horizontal = 10.dp, vertical = 6.dp),
+            contentAlignment = Alignment.Center,
         ) {
-            Text("←", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+            Text("←", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp)
         }
 
         // Compact Tabs strip
@@ -261,6 +264,7 @@ private fun TopBarIconPill(
 ) {
     Box(
         modifier = Modifier
+            .defaultMinSize(minWidth = 42.dp, minHeight = 40.dp)
             .clip(RoundedCornerShape(10.dp))
             .background(if (accent) ElectricViolet.copy(alpha = 0.22f) else Color.White.copy(alpha = 0.08f))
             .clickable(onClick = onClick)
@@ -272,6 +276,8 @@ private fun TopBarIconPill(
             color = if (accent) ElectricViolet else Color.White,
             fontSize = 13.sp,
             fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }
@@ -525,7 +531,7 @@ private fun CircularDockIconButton(
 ) {
     Box(
         modifier = Modifier
-            .size(32.dp)
+            .size(40.dp)
             .clip(CircleShape)
             .background(Color.White.copy(alpha = if (enabled) 0.09f else 0.03f))
             .clickable(enabled = enabled, onClick = onClick),
@@ -534,7 +540,7 @@ private fun CircularDockIconButton(
         Text(
             text = symbol,
             color = if (enabled) Color.White else Color.White.copy(alpha = 0.30f),
-            fontSize = 15.sp,
+            fontSize = 16.sp,
             fontWeight = FontWeight.Bold,
         )
     }
@@ -760,17 +766,17 @@ fun ProSideQuickSliders(
                 onFractionChange = { f -> onThicknessChange(minThickness + f * (maxThickness - minThickness)) },
             )
 
-            // Center Eyedropper Button
+            // Center Eyedropper Button (comfortable touch target)
             Box(
                 modifier = Modifier
-                    .size(30.dp)
+                    .size(38.dp)
                     .clip(CircleShape)
                     .background(if (eyedropperActive) ElectricViolet else Color.White.copy(alpha = 0.10f))
                     .border(1.dp, activeColor.copy(alpha = 0.8f), CircleShape)
                     .clickable(onClick = onToggleEyedropper),
                 contentAlignment = Alignment.Center,
             ) {
-                Text("💧", fontSize = 12.sp)
+                Text("💧", fontSize = 14.sp)
             }
 
             // Vertical Opacity Track

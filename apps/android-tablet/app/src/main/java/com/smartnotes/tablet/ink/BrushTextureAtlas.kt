@@ -128,7 +128,9 @@ object BrushTextureAtlas {
     }
 
     /**
-     * Generates an organic marbled wet watercolor stamp with characteristic edge-darkening pigment pooling.
+     * Generates an organic marbled alpha-only wet watercolor stamp:
+     * - Pure white RGB (0x00FFFFFF) so tinting NEVER muddies colors toward black on dark canvases.
+     * - Alpha-only internal paper granulation (0.55..0.90) + concentrated edge pigment pooling (up to 1.0 alpha).
      */
     private fun generateWetPigmentStamp(size: Int): Bitmap {
         val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
@@ -142,18 +144,18 @@ object BrushTextureAtlas {
                 val dx = (x + 0.5f - half) / half
                 val ang = atan2(dy.toDouble(), dx.toDouble()).toFloat()
                 // Organic irregular wet boundary
-                val boundary = 0.86f + 0.08f * sin(ang * 3f) + 0.05f * cos(ang * 5f + 1.1f)
+                val boundary = 0.88f + 0.07f * sin(ang * 3f) + 0.04f * cos(ang * 5f + 1.1f)
                 val r = hypot(dx, dy) / boundary
                 val alpha = if (r >= 1f) {
                     0
                 } else {
-                    // Inner marbled granulation + darker wet edge pooling around r = 0.72..0.92
-                    val wave = 0.5f + 0.5f * sin((dx * 5.2f + dy * 4.3f) * PI.toFloat())
-                    val grain = marble[y * size + x] * 0.35f + wave * 0.65f
-                    val centerFill = 0.42f + 0.30f * grain
-                    val edgeRing = exp(-((r - 0.82f) * (r - 0.82f)) / 0.018f) * 0.52f
-                    val outerTaper = ((1f - r) / 0.14f).coerceIn(0f, 1f)
-                    ((centerFill + edgeRing) * outerTaper * 255f).toInt().coerceIn(0, 255)
+                    // Alpha-only granulation mask (0.55..0.88 inside) + higher-opacity edge pool around r = 0.78..0.92
+                    val wave = 0.5f + 0.5f * sin((dx * 4.8f + dy * 4.1f) * PI.toFloat())
+                    val grain = marble[y * size + x] * 0.28f + wave * 0.72f
+                    val centerAlpha = 0.55f + 0.30f * grain
+                    val edgePool = exp(-((r - 0.83f) * (r - 0.83f)) / 0.016f) * 0.38f
+                    val outerTaper = ((1f - r) / 0.12f).coerceIn(0f, 1f)
+                    ((centerAlpha + edgePool).coerceIn(0f, 1f) * outerTaper * 255f).toInt().coerceIn(0, 255)
                 }
                 pixels[y * size + x] = (alpha shl 24) or 0x00FFFFFF
             }

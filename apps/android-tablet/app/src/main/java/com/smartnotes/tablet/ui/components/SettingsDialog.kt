@@ -1,12 +1,12 @@
 package com.smartnotes.tablet.ui.components
 
-import android.view.KeyEvent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -20,6 +20,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
@@ -27,13 +29,19 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -49,6 +57,7 @@ import com.smartnotes.tablet.R
 import com.smartnotes.tablet.ink.FocusPenGestureManager
 import com.smartnotes.tablet.ink.FocusPenGestureSlot
 import com.smartnotes.tablet.ink.FocusPenMappedAction
+import com.smartnotes.tablet.ink.HardwareStylusBus
 import com.smartnotes.tablet.ui.AppUpdateUiState
 import com.smartnotes.tablet.ui.theme.ElectricViolet
 
@@ -72,11 +81,19 @@ fun WorkspaceSettingsDialog(
     onTogglePerfHud: (Boolean) -> Unit,
     onUpdateSyncUrl: (String) -> Unit,
     onToggleDarkMode: () -> Unit,
+    onTextInputFocusChanged: (Boolean) -> Unit = {},
     onDismiss: () -> Unit,
 ) {
+    val context = LocalContext.current
     val recorderState by gestureManager.state.collectAsState()
+    val detectedDevices by HardwareStylusBus.detectedDevices.collectAsState()
+    val rawEvents by HardwareStylusBus.recentEvents.collectAsState()
 
-    Dialog(onDismissRequest = onDismiss) {
+    Dialog(onDismissRequest = {
+        gestureManager.cancelRecording()
+        onTextInputFocusChanged(false)
+        onDismiss()
+    }) {
         Surface(
             modifier = Modifier
                 .fillMaxWidth()
@@ -113,8 +130,8 @@ fun WorkspaceSettingsDialog(
                     }
                 }
 
-                // Focus Pen Pro Barrel Slide & Double-Press Mapping
-                Text("Focus Pen Pro — Slide pe corpul pixului", color = Color(0xFF94A3B8), fontSize = 12.sp)
+                // Focus Pen Pro Barrel Slide default target
+                Text("Focus Pen Pro — Slide pe corpul pixului (implicit)", color = Color(0xFF94A3B8), fontSize = 12.sp)
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     listOf(
                         SlideGestureTarget.BRUSH_WIDTH to "Grosime",
@@ -129,93 +146,213 @@ fun WorkspaceSettingsDialog(
                     }
                 }
 
-                Text("Focus Pen Pro — Acțiune Double-Tap / Buton Principal", color = Color(0xFF94A3B8), fontSize = 12.sp)
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    FocusPenMappedAction.entries.forEach { act ->
-                        FilterChip(
-                            selected = recorderState.bindings.doubleTapAction == act,
-                            onClick = { gestureManager.setDoubleTapAction(act) },
-                            label = { Text(act.labelRo, fontSize = 11.sp) },
-                        )
-                    }
-                }
-
-                // Fix 5C: Interactive HyperOS Gesture Recorder ("Învață Gestul / Detectează gest")
+                // =========================================================================
+                // CALIBRARE & GESTURI FOCUS PEN PRO (HYPEROS / ANDROID 14+ HARDWARE BUS)
+                // =========================================================================
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
+                        .clip(RoundedCornerShape(14.dp))
                         .background(Color(0xFF0D0E12))
-                        .border(1.dp, ElectricViolet.copy(alpha = 0.35f), RoundedCornerShape(12.dp))
-                        .padding(10.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                        .border(1.dp, ElectricViolet.copy(alpha = 0.45f), RoundedCornerShape(14.dp))
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Text(
-                        "Calibrare & Înregistrare Gesturi Focus Pen Pro (HyperOS)",
-                        color = ElectricViolet,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    Text(
-                        "Apasă „Detectează gest” și execută gestul fizic pe pix pentru a salva automat KeyCode-ul HyperOS.",
-                        color = Color(0xFF94A3B8),
-                        fontSize = 10.sp,
-                    )
-                    val b = recorderState.bindings
-                    listOf(
-                        FocusPenGestureSlot.DOUBLE_TAP to b.doubleTapKeyCode,
-                        FocusPenGestureSlot.SWIPE_UP to b.swipeUpKeyCode,
-                        FocusPenGestureSlot.SWIPE_DOWN to b.swipeDownKeyCode,
-                        FocusPenGestureSlot.PINCH to b.pinchKeyCode,
-                    ).forEach { (slot, code) ->
-                        val isRec = recorderState.recordingSlot == slot
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(slot.labelRo, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            "Calibrare & Gesturi Focus Pen Pro (HyperOS)",
+                            color = ElectricViolet,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.weight(1f),
+                        )
+                        TextButton(onClick = { gestureManager.resetDefaults() }) {
+                            Text("Reset", color = Color(0xFF94A3B8), fontSize = 10.sp)
+                        }
+                    }
+
+                    // SECȚIUNEA 1 — Dispozitive Detectate (InputDevice live)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("1. Dispozitive Detectate (${detectedDevices.size})", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            "↻ Reîmprospătează",
+                            color = Color(0xFF38BDF8),
+                            fontSize = 10.sp,
+                            modifier = Modifier.clickable { HardwareStylusBus.refreshDetectedDevices(context) },
+                        )
+                    }
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Color(0xFF14161F))
+                            .padding(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(3.dp),
+                    ) {
+                        if (detectedDevices.isEmpty()) {
+                            Text("Niciun stylus sau dispozitiv HID extern detectat încă.", color = Color(0xFF94A3B8), fontSize = 10.sp)
+                        } else {
+                            detectedDevices.take(6).forEach { dev ->
                                 Text(
-                                    "KeyCode: $code (${KeyEvent.keyCodeToString(code)})",
-                                    color = Color(0xFF94A3B8),
+                                    text = "${if (dev.isStylus) "✒️" else "⌨️"} ${dev.name} [${dev.sourcesLabel}]",
+                                    color = if (dev.isStylus) Color(0xFF34D399) else Color(0xFFCBD5E1),
                                     fontSize = 10.sp,
-                                )
-                            }
-                            OutlinedButton(
-                                onClick = {
-                                    if (isRec) gestureManager.cancelRecording() else gestureManager.startRecording(slot)
-                                },
-                            ) {
-                                Text(
-                                    if (isRec) "Aștept gest..." else "Detectează gest",
-                                    fontSize = 10.sp,
-                                    color = if (isRec) Color(0xFF34D399) else Color.White,
+                                    fontFamily = FontFamily.Monospace,
                                 )
                             }
                         }
                     }
 
-                    if (recorderState.rawEventLog.isNotEmpty()) {
-                        Spacer(Modifier.height(2.dp))
-                        Text("Log evenimente brute HyperOS:", color = Color(0xFF94A3B8), fontSize = 10.sp)
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(Color(0xFF07080B))
-                                .padding(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(2.dp),
-                        ) {
-                            recorderState.rawEventLog.take(6).forEach { line ->
+                    // SECȚIUNEA 2 — Raw Event Stream (Live Monitor din HardwareStylusBus — ultimele 15 evenimente)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("2. Raw Event Stream (Live — ultimele 15)", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                        if (rawEvents.isNotEmpty()) {
+                            Text(
+                                "Curăță",
+                                color = Color(0xFFF87171),
+                                fontSize = 10.sp,
+                                modifier = Modifier.clickable { HardwareStylusBus.clearRecentEvents() },
+                            )
+                        }
+                    }
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Color(0xFF07080B))
+                            .padding(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        if (rawEvents.isEmpty()) {
+                            Text(
+                                "Atinge, apasă butoanele sau fă swipe/pinch pe Focus Pen Pro — evenimentele brute apar instant aici.",
+                                color = Color(0xFF64748B),
+                                fontSize = 9.sp,
+                                fontFamily = FontFamily.Monospace,
+                            )
+                        } else {
+                            rawEvents.take(15).forEach { ev ->
                                 Text(
-                                    text = line,
-                                    color = Color(0xFF34D399),
+                                    text = ev.formattedLine,
+                                    color = if (ev.isHoverOnly) Color(0xFF38BDF8) else Color(0xFF34D399),
                                     fontSize = 9.sp,
                                     fontFamily = FontFamily.Monospace,
                                 )
                             }
                         }
+                    }
+
+                    // SECȚIUNEA 3 — Gesture Recorder (Mapare Reală cu Listening 5s + Acțiune per gest)
+                    Text("3. Gesture Recorder (Mapare Reală)", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                    recorderState.statusHint?.let { hint ->
+                        Text(
+                            text = hint,
+                            color = if (recorderState.recordingSlot != null) Color(0xFF34D399) else Color(0xFFFBBF24),
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    }
+
+                    FocusPenGestureSlot.entries.forEach { slot ->
+                        val binding = recorderState.bindings.bindingFor(slot)
+                        val isRec = recorderState.recordingSlot == slot
+                        var actionMenuOpen by remember(slot) { mutableStateOf(false) }
+
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(if (isRec) ElectricViolet.copy(alpha = 0.16f) else Color(0xFF14161F))
+                                .border(
+                                    1.dp,
+                                    if (isRec) Color(0xFF34D399) else Color.White.copy(alpha = 0.06f),
+                                    RoundedCornerShape(10.dp),
+                                )
+                                .padding(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(slot.labelRo, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                                    Text(
+                                        binding.signature.displayLabel(),
+                                        color = Color(0xFF94A3B8),
+                                        fontSize = 9.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                    )
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        if (isRec) gestureManager.cancelRecording() else gestureManager.startRecording(slot)
+                                    },
+                                ) {
+                                    Text(
+                                        if (isRec) "Listening (${recorderState.recordingRemainingSec}s)..." else "Înregistrează gest",
+                                        fontSize = 10.sp,
+                                        color = if (isRec) Color(0xFF34D399) else Color.White,
+                                    )
+                                }
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text("Acțiune asociată:", color = Color(0xFF94A3B8), fontSize = 10.sp)
+                                Box {
+                                    FilterChip(
+                                        selected = true,
+                                        onClick = { actionMenuOpen = true },
+                                        label = { Text("${binding.action.labelRo} ▾", fontSize = 10.sp) },
+                                    )
+                                    DropdownMenu(expanded = actionMenuOpen, onDismissRequest = { actionMenuOpen = false }) {
+                                        FocusPenMappedAction.entries.forEach { act ->
+                                            DropdownMenuItem(
+                                                text = { Text(act.labelRo, fontSize = 12.sp) },
+                                                onClick = {
+                                                    actionMenuOpen = false
+                                                    gestureManager.setSlotAction(slot, act)
+                                                },
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // SECȚIUNEA 4 — Avertizare & Ajutor HyperOS
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Color(0x26FBBF24))
+                            .border(1.dp, Color(0x66FBBF24), RoundedCornerShape(8.dp))
+                            .padding(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Text("4. Avertizare HyperOS (Xiaomi Pad 8 Pro)", color = Color(0xFFFBBF24), fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                        Text(
+                            "Dacă un gest de pe Focus Pen Pro declanșează o acțiune globală HyperOS (ex. screenshot sau deschidere Mi Canvas) și nu apare deloc în Raw Event Stream, dezactivează scurtătura de sistem din: Setări Tabletă → Stylus și tastatură.",
+                            color = Color(0xFFE2E8F0),
+                            fontSize = 10.sp,
+                        )
                     }
                 }
 
@@ -294,7 +431,9 @@ fun WorkspaceSettingsDialog(
                 OutlinedTextField(
                     value = syncBackendUrl,
                     onValueChange = onUpdateSyncUrl,
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .onFocusChanged { onTextInputFocusChanged(it.isFocused) },
                     singleLine = true,
                     label = { Text("Sync & AI Server URL", fontSize = 11.sp) },
                 )
@@ -367,7 +506,14 @@ fun WorkspaceSettingsDialog(
                     fontSize = 11.sp,
                 )
 
-                Button(onClick = onDismiss, modifier = Modifier.align(Alignment.End)) {
+                Button(
+                    onClick = {
+                        gestureManager.cancelRecording()
+                        onTextInputFocusChanged(false)
+                        onDismiss()
+                    },
+                    modifier = Modifier.align(Alignment.End),
+                ) {
                     Text("Închide")
                 }
             }

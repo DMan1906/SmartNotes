@@ -152,4 +152,71 @@ object NotebookPageLayout {
 
     fun clampPointToBounds(wx: Float, wy: Float, bounds: BoundingBox): Pair<Float, Float> =
         wx.coerceIn(bounds.minX, bounds.maxX) to wy.coerceIn(bounds.minY, bounds.maxY)
+
+    /**
+     * Computes guaranteed safe placement bounds inside [pageBounds] for ANY inserted object in NOTEBOOK mode
+     * (MathResultObject, CanvasAiNoteItem, TextBox, Plot2D) from Auto-Detect, fx button, or Lasso.
+     *
+     * Smart placement order when [equationBounds] is supplied:
+     * 1. Right of equation: x = eqBounds.maxX + gap, y = eqBounds.centerY - h/2
+     * 2. If overflows right margin -> immediately below equation: x = eqBounds.minX, y = eqBounds.maxY + gap
+     * 3. If overflows bottom margin -> above equation: x = eqBounds.minX, y = eqBounds.minY - h - gap
+     * 4. Final absolute clamping inside [pageBounds] inset by [padding].
+     */
+    fun computeSafePlacementBounds(
+        preferredRect: BoundingBox,
+        pageBounds: BoundingBox,
+        padding: Float = 16f,
+        equationBounds: BoundingBox? = null,
+        gap: Float = 12f,
+    ): BoundingBox {
+        val safePadX = padding.coerceAtMost(pageBounds.width * 0.25f)
+        val safePadY = padding.coerceAtMost(pageBounds.height * 0.25f)
+        val maxAllowedWidth = (pageBounds.width - 2f * safePadX).coerceAtLeast(24f)
+        val maxAllowedHeight = (pageBounds.height - 2f * safePadY).coerceAtLeast(20f)
+        val finalWidth = preferredRect.width.coerceAtLeast(24f).coerceAtMost(maxAllowedWidth)
+        val finalHeight = preferredRect.height.coerceAtLeast(20f).coerceAtMost(maxAllowedHeight)
+
+        var x: Float
+        var y: Float
+        if (equationBounds != null) {
+            // 1. Try immediately to the right of the equation
+            x = equationBounds.maxX + gap
+            y = equationBounds.centerY - finalHeight * 0.5f
+
+            // 2. If it overflows the right margin -> move immediately below the equation
+            if (x + finalWidth > pageBounds.maxX - safePadX) {
+                x = equationBounds.minX
+                y = equationBounds.maxY + gap
+
+                // 3. If it overflows the bottom margin -> move above the equation
+                if (y + finalHeight > pageBounds.maxY - safePadY) {
+                    y = equationBounds.minY - finalHeight - gap
+                }
+            }
+        } else {
+            x = preferredRect.minX
+            y = preferredRect.minY
+        }
+
+        // 4. Final absolute clamp strictly inside pageBounds with padding
+        val minX = pageBounds.minX + safePadX
+        val maxX = (pageBounds.maxX - finalWidth - safePadX).coerceAtLeast(minX)
+        val minY = pageBounds.minY + safePadY
+        val maxY = (pageBounds.maxY - finalHeight - safePadY).coerceAtLeast(minY)
+        val finalX = x.coerceIn(minX, maxX)
+        val finalY = y.coerceIn(minY, maxY)
+        return BoundingBox(
+            minX = finalX,
+            minY = finalY,
+            maxX = finalX + finalWidth,
+            maxY = finalY + finalHeight,
+        )
+    }
+
+    fun isStrictlyInsidePage(rect: BoundingBox, pageBounds: BoundingBox, tolerance: Float = 2f): Boolean =
+        rect.minX >= pageBounds.minX - tolerance &&
+            rect.maxX <= pageBounds.maxX + tolerance &&
+            rect.minY >= pageBounds.minY - tolerance &&
+            rect.maxY <= pageBounds.maxY + tolerance
 }
