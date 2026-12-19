@@ -459,6 +459,7 @@ private fun SmartNotesEditorScreen(
                         strokeLookup = viewModel::getStrokeById,
                         onEraseSessionStarted = viewModel::beginEraseSession,
                         onEraseStep = { wx, wy, radius, tool -> viewModel.applyLiveEraseStep(wx, wy, radius, tool) },
+                        onErasePathCommitted = viewModel::commitTwoPhaseErasePath,
                         onEraseSessionCommitted = viewModel::commitEraseSession,
                         onEraseSessionCanceled = viewModel::cancelEraseSession,
                         onSmartTapeCreated = viewModel::createSmartTape,

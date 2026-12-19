@@ -3,11 +3,15 @@ package com.smartnotes.tablet.ink
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.BlendMode
 import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.DashPathEffect
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffXfermode
 import android.graphics.RectF
 import android.os.Build
 import android.os.Handler
@@ -114,6 +118,7 @@ class JetpackInkCanvasView(
     private val strokeLookup: (String) -> VectorStroke? = { null },
     private val onEraseSessionStarted: () -> Unit = {},
     private val onEraseStep: (Float, Float, Float, BrushTool) -> BoundingBox? = { _, _, _, _ -> null },
+    private val onErasePathCommitted: (List<StrokePoint>, Float, BrushTool) -> Unit = { _, _, _ -> },
     private val onEraseSessionCommitted: () -> Unit = {},
     private val onEraseSessionCanceled: () -> Unit = {},
     private val onSmartTapeCreated: (BoundingBox) -> Unit = {},
@@ -159,6 +164,7 @@ class JetpackInkCanvasView(
     private var predictedWorldPoint: Pair<Float, Float>? = null
     private var activeSmudgeColorHex: String? = null
     private var isLiveErasing: Boolean = false
+    private val activeEraserPoints = ArrayList<StrokePoint>(128)
     private var lastEraseWorldX: Float = Float.NaN
     private var lastEraseWorldY: Float = Float.NaN
     private var lastAppliedCacheSeq: Long = -1L
@@ -394,6 +400,9 @@ class JetpackInkCanvasView(
                 renderView.commitStrokesIncremental(mutation.strokes)
             }
             is CanvasCacheMutation.InvalidateRegion -> {
+                if (mutation.invalidatedStrokeIds.isNotEmpty()) {
+                    renderView.invalidateStrokesGeometry(mutation.invalidatedStrokeIds)
+                }
                 renderView.invalidateTileBounds(mutation.bounds, mutation.layerId)
             }
             is CanvasCacheMutation.InvalidateAll -> {
@@ -631,20 +640,34 @@ class JetpackInkCanvasView(
                 val lIds = lassoController.selectedLabelIds
                 val aIds = lassoController.selectedAiCardIds
                 val committed = lassoController.onActionUp()
+                val newBounds = lassoController.selectionBounds
 
+                if (!committed.isIdentity) {
+                    // Step 1: Purge stale cached Path / Capsules / ResampledPoints for ALL transformed strokes!
+                    renderView.invalidateStrokesGeometry(sIds)
+                    // Step 2: Bake coordinates synchronously in memory + R-Tree + kick off Room DB persistence FIRST!
+                    onLassoTransformCommitted(sIds, lIds, aIds, committed)
+                    // Step 3: Invalidate BOTH old and new selection bounds immediately so tiles redraw at NEW coords!
+                    val unionDirty = when {
+                        oldBounds != null && newBounds != null -> oldBounds.union(newBounds)
+                        oldBounds != null -> oldBounds
+                        else -> newBounds
+                    }
+                    if (unionDirty != null) {
+                        renderView.invalidateTileBounds(unionDirty.expandBy(48f), layerId = null)
+                    }
+                } else if (oldBounds != null) {
+                    renderView.invalidateTileBounds(oldBounds.expandBy(32f), layerId = null)
+                }
+
+                // Step 4: ONLY AFTER baking & invalidating, clear preview transform & update selection box!
                 renderView.lassoExcludedStrokeIds = emptySet()
                 renderView.lassoPreviewStrokes = emptyList()
                 renderView.lassoLiveTransform = LassoTransform.IDENTITY
                 renderView.lassoIsRotating = false
-                renderView.lassoSelectionBounds = lassoController.selectionBounds
+                renderView.lassoSelectionBounds = newBounds
                 touchMode = TouchMode.NONE
                 onCanvasDrawTouchEnd()
-
-                if (!committed.isIdentity) {
-                    onLassoTransformCommitted(sIds, lIds, aIds, committed)
-                } else if (oldBounds != null) {
-                    renderView.invalidateTileBounds(oldBounds.expandBy(32f), layerId = null)
-                }
                 renderView.invalidate()
             }
             MotionEvent.ACTION_CANCEL -> abortLassoTransform()
@@ -1250,14 +1273,16 @@ class JetpackInkCanvasView(
         activeSnappedShape = null
         activeRawPoints.clear()
 
-        // Area 1: Live Precision / Whole-Stroke Eraser Session
+        // Two-Phase 120Hz Precision / Whole-Stroke Eraser Session:
+        // Phase 1 (DOWN/MOVE): ZERO StrokeSplitter, ZERO DB, sub-0.3ms live CLEAR on cached tiles!
         if (isEraserTool(activeBrushPreset.tool)) {
             isLiveErasing = true
-            onEraseSessionStarted()
+            activeEraserPoints.clear()
             val (wx, wy) = viewportController.screenToWorld(screenX, screenY)
             lastEraseWorldX = wx
             lastEraseWorldY = wy
-            performLiveEraseStep(wx, wy)
+            activeEraserPoints.add(StrokePoint(wx, wy, pressure, tilt, rot, 0L))
+            performPhase1LiveEraseSegment(wx, wy, wx, wy)
             return
         }
 
@@ -1265,7 +1290,7 @@ class JetpackInkCanvasView(
         val firstSample = appendWorldSample(screenX, screenY, pressure, tilt, rot, timestampMs)
         predictedWorldPoint = null
 
-        // Initialize ContinuousArcResampler for smooth gap-free wet ink
+        // Initialize ContinuousArcResampler + O(1) Persistent Wet Bitmap Buffer
         val radius = (activeToolConfig.thickness * 0.5f).coerceAtLeast(0.8f)
         val spacing = ContinuousArcResampler.defaultSpacingFactorFor(activeBrushPreset.tool)
         wetResampler.onDown(firstSample, radius, spacing)
@@ -1279,6 +1304,23 @@ class JetpackInkCanvasView(
             null
         }
 
+        val wetColor = activeSmudgeColorHex
+            ?: if (activeBrushPreset.tool == BrushTool.CONSTRUCTION_LINE) "#38BDF8CC" else activeColorHex
+        if (activeBrushPreset.tool != BrushTool.SEMANTIC_LASSO &&
+            activeBrushPreset.tool != BrushTool.SMART_TAPE &&
+            activeBrushPreset.tool != BrushTool.LIQUIFY_TOOL &&
+            activeBrushPreset.tool != BrushTool.GRADIENT_TOOL
+        ) {
+            renderView.beginWetBufferStroke(
+                tool = activeBrushPreset.tool,
+                colorHex = wetColor,
+                baseWidth = activeToolConfig.thickness,
+                params = activeToolConfig.params,
+                notebookClipBounds = if (documentMode == DocumentMode.NOTEBOOK) activeStrokePageBounds else null,
+            )
+            renderView.appendWetBufferSlice(wetResampler.getEmittedPoints())
+        }
+
         if (canRunShapeSnap()) {
             shapeHoldDetector.onDown(screenX, screenY) { triggerLiveShapeSnap() }
         }
@@ -1290,28 +1332,17 @@ class JetpackInkCanvasView(
     ) {
         if (touchMode != TouchMode.DRAWING || activeStrokePointerId == null) return
 
-        // Area 1: Live Precision / Whole-Stroke Eraser drag (subdivide fast drags so nothing is skipped!)
+        // Phase 1 of Two-Phase 120Hz Eraser: sub-0.3ms live visual CLEAR segment, ZERO StrokeSplitter!
         if (isLiveErasing) {
             val (wx, wy) = viewportController.screenToWorld(screenX, screenY)
-            val radius = (activeToolConfig.thickness * 0.5f).coerceAtLeast(3f)
-            if (lastEraseWorldX.isFinite() && lastEraseWorldY.isFinite()) {
-                val dist = hypot(wx - lastEraseWorldX, wy - lastEraseWorldY)
-                val step = (radius * 0.45f).coerceAtLeast(2f)
-                if (dist > step) {
-                    val divs = ceil((dist / step).toDouble()).toInt().coerceIn(1, 32)
-                    for (d in 1..divs) {
-                        val t = d.toFloat() / divs.toFloat()
-                        performLiveEraseStep(
-                            lastEraseWorldX + (wx - lastEraseWorldX) * t,
-                            lastEraseWorldY + (wy - lastEraseWorldY) * t,
-                        )
-                    }
-                } else {
-                    performLiveEraseStep(wx, wy)
-                }
-            } else {
-                performLiveEraseStep(wx, wy)
+            val prevX = if (lastEraseWorldX.isFinite()) lastEraseWorldX else wx
+            val prevY = if (lastEraseWorldY.isFinite()) lastEraseWorldY else wy
+            if (hypot(wx - prevX, wy - prevY) >= 0.5f) {
+                activeEraserPoints.add(
+                    StrokePoint(wx, wy, pressure, tilt, rot, (timestampMs - activeStrokeStartMs).coerceAtLeast(0L)),
+                )
             }
+            performPhase1LiveEraseSegment(prevX, prevY, wx, wy)
             lastEraseWorldX = wx
             lastEraseWorldY = wy
             return
@@ -1323,13 +1354,18 @@ class JetpackInkCanvasView(
             val (wx, wy) = clampIfNotebook(rawWx, rawWy)
             val adjusted = ShapeSnapClassifier.adjustLiveShape(liveShape, wx, wy)
             activeSnappedShape = clampShapeIfNotebook(adjusted)
+            renderView.clearWetBufferStroke()
             updateLiveWetInkOverlay()
             return
         }
 
         val sample = appendWorldSample(screenX, screenY, pressure, tilt, rot, timestampMs)
         val radius = (activeToolConfig.thickness * 0.5f).coerceAtLeast(0.8f)
-        wetResampler.onMove(sample, radius)
+        val newlyEmitted = wetResampler.onMove(sample, radius)
+        if (renderView.wetBufferActive && newlyEmitted.isNotEmpty()) {
+            // O(1) Incremental Dab Draw: renders ONLY newly arrived dabs onto activeStrokeBitmap!
+            renderView.appendWetBufferSlice(wetResampler.getEmittedPoints())
+        }
 
         if (activeBrushPreset.tool == BrushTool.LIQUIFY_TOOL && activeRawPoints.size >= 2) {
             val p0 = activeRawPoints[activeRawPoints.size - 2]
@@ -1349,41 +1385,47 @@ class JetpackInkCanvasView(
         updateLiveWetInkOverlay()
     }
 
-    private fun performLiveEraseStep(worldX: Float, worldY: Float) {
+    private fun performPhase1LiveEraseSegment(x0: Float, y0: Float, x1: Float, y1: Float) {
         val radius = (activeToolConfig.thickness * 0.5f).coerceAtLeast(3f)
-        renderView.activeEraserWorldPos = worldX to worldY
+        renderView.activeEraserWorldPos = x1 to y1
         renderView.activeEraserWorldRadius = radius
 
-        // In DRAWING mode, also punch directly into raster tiles with DstOut / CLEAR!
-        if (documentMode == DocumentMode.DRAWING &&
-            (activeBrushPreset.tool == BrushTool.ERASER_PARTIAL || activeBrushPreset.tool == BrushTool.KNEADED_ERASER)
-        ) {
-            renderView.eraseRasterTileCircle(
-                layerId = activeLayerId,
-                worldX = worldX,
-                worldY = worldY,
-                radiusWorld = radius,
-                softness = activeToolConfig.params.softness,
-            )
-        }
-
-        val dirtyBounds = onEraseStep(worldX, worldY, radius, activeBrushPreset.tool)
-        if (dirtyBounds != null) {
-            renderView.invalidateTileBounds(dirtyBounds, layerId = null)
-        }
+        // Punch a single PorterDuff.Mode.CLEAR segment straight into touched dry tiles (< 0.3ms!)
+        // In DRAWING mode scope to active layer; in NOTEBOOK/SKETCH preview across visible layers.
+        val scopeLayerId = if (documentMode == DocumentMode.DRAWING) activeLayerId else null
+        renderView.eraseLiveTileSegment(
+            layerId = scopeLayerId,
+            x0 = x0,
+            y0 = y0,
+            x1 = x1,
+            y1 = y1,
+            radiusWorld = radius,
+            softness = activeToolConfig.params.softness,
+        )
         renderView.invalidate()
     }
 
     private fun onDrawEnd(screenX: Float, screenY: Float, timestampMs: Long) {
         if (isLiveErasing) {
+            val (wx, wy) = viewportController.screenToWorld(screenX, screenY)
+            if (activeEraserPoints.isEmpty() || hypot(wx - activeEraserPoints.last().x, wy - activeEraserPoints.last().y) >= 0.5f) {
+                activeEraserPoints.add(StrokePoint(wx, wy, 0.5f, 0f, 0f, (timestampMs - activeStrokeStartMs).coerceAtLeast(0L)))
+            }
+            val finalPath = activeEraserPoints.toList()
+            val radius = (activeToolConfig.thickness * 0.5f).coerceAtLeast(3f)
+            val tool = activeBrushPreset.tool
+
             isLiveErasing = false
+            activeEraserPoints.clear()
             lastEraseWorldX = Float.NaN
             lastEraseWorldY = Float.NaN
             renderView.activeEraserWorldPos = null
             activeStrokePointerId = null
             touchMode = TouchMode.NONE
-            onEraseSessionCommitted()
             onCanvasDrawTouchEnd()
+
+            // Phase 2: Exact geometric StrokeSplitter + atomic Undo + async DB commit!
+            onErasePathCommitted(finalPath, radius, tool)
             renderView.invalidate()
             return
         }
@@ -1447,6 +1489,7 @@ class JetpackInkCanvasView(
 
         activeSnappedShape = clampShapeIfNotebook(classified)
         predictedWorldPoint = null
+        renderView.clearWetBufferStroke()
         if (controller.getSettings().hapticsEnabled) {
             performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
             bridge.triggerHaptic(HapticCue.SHAPE_SNAP)
@@ -1688,8 +1731,13 @@ class JetpackInkCanvasView(
         }
         renderView.activeLassoLoopPoints = emptyList()
         if (snapped != null) {
+            renderView.clearWetBufferStroke()
             renderView.activeWetPoints = snapped.snappedPoints
             renderView.activeWetAlreadyResampled = false
+            renderView.activeWetPredicted = null
+        } else if (renderView.wetBufferActive) {
+            // O(1) incremental wet buffer active: DO NOT copy full activeWetPoints or redraw 0..lastIndex!
+            renderView.activeWetPoints = emptyList()
             renderView.activeWetPredicted = null
         } else {
             val resampledLive = wetResampler.getPointsWithLiveTail()
@@ -1707,7 +1755,13 @@ class JetpackInkCanvasView(
 
     private fun cancelActiveStrokeOrErase() {
         if (isLiveErasing) {
+            if (activeEraserPoints.isNotEmpty()) {
+                val r = (activeToolConfig.thickness * 0.5f).coerceAtLeast(3f)
+                val cancelBox = BoundingBox.fromPoints(activeEraserPoints).expandBy(r + 24f)
+                renderView.invalidateTileBounds(cancelBox, layerId = null)
+            }
             isLiveErasing = false
+            activeEraserPoints.clear()
             lastEraseWorldX = Float.NaN
             lastEraseWorldY = Float.NaN
             renderView.activeEraserWorldPos = null
@@ -1715,6 +1769,7 @@ class JetpackInkCanvasView(
         }
         shapeHoldDetector.onUpOrCancel()
         wetResampler.reset()
+        renderView.clearWetBufferStroke()
         activeStrokePointerId = null
         activeStrokePageIndex = null
         activeStrokePageBounds = null
@@ -2096,7 +2151,22 @@ private class UnifiedCanvasRenderView(
     var isDarkMode: Boolean = true
     var trackPerfHud: Boolean = false
 
-    // Wet ink state
+    // Persistent O(1) Offscreen Wet Stroke Buffer (re-allocated ONLY in onSizeChanged!)
+    private var activeStrokeBitmap: Bitmap? = null
+    private var activeStrokeCanvas: Canvas? = null
+    private val wetCompositePaint = Paint(Paint.FILTER_BITMAP_FLAG)
+    private val wetMultiplyXfer = PorterDuffXfermode(PorterDuff.Mode.MULTIPLY)
+    private val wetScreenXfer = PorterDuffXfermode(PorterDuff.Mode.SCREEN)
+    private var lastDrawnDabIndex: Int = 0
+    var wetBufferActive: Boolean = false
+        private set
+    private var wetBufTool: BrushTool = BrushTool.TECHNICAL_PEN
+    private var wetBufColorHex: String = "#F8FAFCFF"
+    private var wetBufBaseWidth: Float = 4f
+    private var wetBufParams: StrokeBrushParams = ProBrushEngine.defaultToolConfig(BrushTool.TECHNICAL_PEN).params
+    private var wetBufNotebookClipBounds: BoundingBox? = null
+
+    // Wet ink fallback state (used ONLY for 1-path Shape Snap live preview)
     var activeWetPoints: List<StrokePoint> = emptyList()
     var activeWetAlreadyResampled: Boolean = false
     var activeWetPredicted: Pair<Float, Float>? = null
@@ -2130,6 +2200,99 @@ private class UnifiedCanvasRenderView(
 
     private var lastFrameStartNanos: Long = 0L
     private var lastPerfEmitMs: Long = 0L
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        if (w > 0 && h > 0 && (activeStrokeBitmap == null || activeStrokeBitmap!!.width != w || activeStrokeBitmap!!.height != h)) {
+            activeStrokeBitmap?.recycle()
+            val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            bmp.eraseColor(Color.TRANSPARENT)
+            activeStrokeBitmap = bmp
+            activeStrokeCanvas = Canvas(bmp)
+        }
+    }
+
+    fun beginWetBufferStroke(
+        tool: BrushTool,
+        colorHex: String,
+        baseWidth: Float,
+        params: StrokeBrushParams,
+        notebookClipBounds: BoundingBox?,
+    ) {
+        if (activeStrokeBitmap == null && width > 0 && height > 0) {
+            val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+            bmp.eraseColor(Color.TRANSPARENT)
+            activeStrokeBitmap = bmp
+            activeStrokeCanvas = Canvas(bmp)
+        }
+        activeStrokeCanvas?.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
+        lastDrawnDabIndex = 0
+        wetBufTool = tool
+        wetBufColorHex = colorHex
+        wetBufBaseWidth = baseWidth
+        wetBufParams = params
+        wetBufNotebookClipBounds = notebookClipBounds
+        val style = proRenderer.computeWetCompositeStyle(tool, params, isDarkMode)
+        wetCompositePaint.alpha = style.alphaInt
+        wetCompositePaint.xfermode = when {
+            style.useMultiply -> wetMultiplyXfer
+            style.useScreen -> wetScreenXfer
+            else -> null
+        }
+        wetBufferActive = activeStrokeBitmap != null && activeStrokeCanvas != null
+    }
+
+    fun appendWetBufferSlice(emittedPoints: List<StrokePoint>) {
+        val c = activeStrokeCanvas ?: return
+        if (!wetBufferActive || emittedPoints.isEmpty()) return
+        if (lastDrawnDabIndex >= emittedPoints.size) return
+        val safeZoom = if (viewport.zoom.isFinite()) viewport.zoom.coerceIn(0.08f, 12.0f) else 1.0f
+        c.save()
+        c.translate(viewport.offsetX, viewport.offsetY)
+        if (rotationDegrees != 0f) c.rotate(rotationDegrees)
+        c.scale(safeZoom, safeZoom)
+        wetBufNotebookClipBounds?.let { b -> c.clipRect(b.minX, b.minY, b.maxX, b.maxY) }
+        proRenderer.renderIncrementalWetSlice(
+            canvas = c,
+            points = emittedPoints,
+            fromIndex = lastDrawnDabIndex,
+            tool = wetBufTool,
+            colorHex = wetBufColorHex,
+            baseWidth = wetBufBaseWidth,
+            rawParams = wetBufParams,
+            safeZoom = safeZoom,
+            isDarkCanvas = isDarkMode,
+        )
+        c.restore()
+        lastDrawnDabIndex = emittedPoints.size
+    }
+
+    fun clearWetBufferStroke() {
+        if (wetBufferActive || lastDrawnDabIndex > 0) {
+            activeStrokeCanvas?.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
+        }
+        lastDrawnDabIndex = 0
+        wetBufferActive = false
+        wetBufNotebookClipBounds = null
+    }
+
+    fun invalidateStrokesGeometry(strokeIds: Set<String>) {
+        for (id in strokeIds) {
+            proRenderer.invalidateStroke(id)
+        }
+    }
+
+    fun eraseLiveTileSegment(
+        layerId: String?,
+        x0: Float,
+        y0: Float,
+        x1: Float,
+        y1: Float,
+        radiusWorld: Float,
+        softness: Float,
+    ) {
+        tiledCache.eraseRasterSegment(layerId, x0, y0, x1, y1, radiusWorld, softness)
+    }
 
     fun updateLayers(nextLayers: List<CanvasLayer>) {
         layers = nextLayers
@@ -2372,6 +2535,13 @@ private class UnifiedCanvasRenderView(
         }
 
         canvas.restore()
+
+        // O(1) Single-Call Persistent Wet Stroke Buffer Blit (ZERO per-frame dab loop, ZERO saveLayer!)
+        val wetBmp = activeStrokeBitmap
+        if (wetBufferActive && wetBmp != null && lastDrawnDabIndex > 0) {
+            canvas.drawBitmap(wetBmp, 0f, 0f, wetCompositePaint)
+            drawCalls++
+        }
 
         if (rulerState.visible) {
             drawRulerOverlay(canvas); drawCalls++

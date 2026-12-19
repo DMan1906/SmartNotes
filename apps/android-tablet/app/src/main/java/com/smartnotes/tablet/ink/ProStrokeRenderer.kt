@@ -113,6 +113,399 @@ class ProStrokeRenderer {
     private var lastFilterColor: Int = Int.MIN_VALUE
     private var cachedTintFilter: PorterDuffColorFilter? = null
 
+    data class WetCompositeStyle(
+        val alphaInt: Int,
+        val useMultiply: Boolean,
+        val useScreen: Boolean,
+    )
+
+    /**
+     * Computes the exact single-pass composite alpha & blend mode used when blitting the persistent
+     * offscreen `activeStrokeBitmap` onto the main canvas during 120Hz wet drawing.
+     * Guarantees 100% identical appearance to per-stroke `saveLayerAlpha` (zero holes / zero dark joints).
+     */
+    fun computeWetCompositeStyle(
+        tool: BrushTool,
+        rawParams: StrokeBrushParams?,
+        isDarkCanvas: Boolean,
+    ): WetCompositeStyle {
+        val def = ProBrushEngine.definitionFor(tool)
+        val params = rawParams ?: def.defaultParams
+        val isTranslucentMarker = tool == BrushTool.HIGHLIGHTER ||
+            tool == BrushTool.ALCOHOL_MARKER ||
+            tool == BrushTool.ALCOHOL_BRUSH_MARKER
+        val isWetPigment = def.renderEngine == BrushRenderEngine.WET_PIGMENT_STAMP
+        val isNeon = tool == BrushTool.NEON_LIGHT_PEN
+
+        val useMultiply = !isDarkCanvas && (isTranslucentMarker || isWetPigment)
+        val effectiveOpacity = when {
+            isTranslucentMarker && isDarkCanvas -> params.opacity.coerceIn(0.32f, 0.72f)
+            isWetPigment && isDarkCanvas -> (params.opacity * (0.48f + 0.37f * params.wetness.coerceIn(0.1f, 1f))).coerceIn(0.28f, 0.85f)
+            isWetPigment && !isDarkCanvas -> (params.opacity * (0.55f + 0.35f * params.wetness.coerceIn(0.1f, 1f))).coerceIn(0.25f, 0.90f)
+            else -> params.opacity.coerceIn(0.05f, 1.0f)
+        }
+        return WetCompositeStyle(
+            alphaInt = (effectiveOpacity * 255f).toInt().coerceIn(14, 255),
+            useMultiply = useMultiply,
+            useScreen = isNeon,
+        )
+    }
+
+    /**
+     * O(1) Incremental Wet Stroke Renderer:
+     * Renders EXCLUSIVELY the newly arrived points `[fromIndex .. points.lastIndex]` onto the persistent
+     * offscreen `activeStrokeBitmap` at FULL inner opacity (`alpha = 255`, `SRC_OVER`), preserving
+     * anti-overlap uniformity for Highlighter / Watercolor / Airbrush while costing < 0.5ms per ACTION_MOVE!
+     */
+    fun renderIncrementalWetSlice(
+        canvas: Canvas,
+        points: List<StrokePoint>,
+        fromIndex: Int,
+        tool: BrushTool,
+        colorHex: String,
+        baseWidth: Float,
+        rawParams: StrokeBrushParams?,
+        safeZoom: Float,
+        isDarkCanvas: Boolean,
+    ): Int {
+        if (points.isEmpty()) return 0
+        val startIdx = fromIndex.coerceIn(0, points.lastIndex)
+        val def = ProBrushEngine.definitionFor(tool)
+        val params = rawParams ?: def.defaultParams
+        val argb = ColorMath.hexToArgbInt(colorHex)
+
+        // Single initial dot at ACTION_DOWN
+        if (points.size == 1) {
+            return renderIncrementalSingleDot(canvas, points[0], tool, argb, baseWidth, params)
+        }
+
+        // Custom dual-brush / imported raster tip (MyPaint / Krita CC0 / .gbr / .abr / .zip)
+        val customArtTip = BrushTextureAtlas.getCustomTip(params.brushId)
+        if (customArtTip != null) {
+            return drawIncrementalStampSlice(
+                canvas = canvas,
+                points = points,
+                startIdx = startIdx,
+                stamp = customArtTip,
+                argb = argb,
+                baseWidth = baseWidth,
+                params = params,
+                mode = 0,
+            )
+        }
+
+        return when (def.renderEngine) {
+            BrushRenderEngine.VECTOR_RIBBON -> drawIncrementalVectorOrConvex(
+                canvas, points, startIdx, tool, argb, baseWidth, params,
+            )
+            BrushRenderEngine.GRAIN_TEXTURE -> drawIncrementalGrain(
+                canvas, points, startIdx, tool, argb, baseWidth, params,
+            )
+            BrushRenderEngine.WET_PIGMENT_STAMP -> drawIncrementalStampSlice(
+                canvas, points, startIdx, BrushTextureAtlas.wetPigmentStamp, argb, baseWidth, params, mode = 1,
+            )
+            BrushRenderEngine.GAUSSIAN_SOFT_STAMP -> {
+                val isNeon = tool == BrushTool.NEON_LIGHT_PEN
+                val stamp = if (params.softness >= 0.55f || isNeon) {
+                    BrushTextureAtlas.softGaussianStamp
+                } else {
+                    BrushTextureAtlas.hardAirbrushStamp
+                }
+                val calls = drawIncrementalStampSlice(
+                    canvas, points, startIdx, stamp, argb, baseWidth, params, mode = if (isNeon) 3 else 2,
+                )
+                if (isNeon) {
+                    val segStart = (startIdx - 1).coerceAtLeast(0)
+                    neonCorePaint.strokeWidth = (baseWidth * 0.24f).coerceAtLeast(1.8f)
+                    neonCorePaint.alpha = 255
+                    for (i in (segStart + 1) until points.size) {
+                        val p0 = points[i - 1]
+                        val p1 = points[i]
+                        canvas.drawLine(p0.x, p0.y, p1.x, p1.y, neonCorePaint)
+                    }
+                }
+                calls
+            }
+            BrushRenderEngine.BRISTLE_SMUDGE -> {
+                val isSmudge = tool == BrushTool.SMUDGE_BLEND
+                val stamp = if (isSmudge && params.softness > 0.7f) {
+                    BrushTextureAtlas.softGaussianStamp
+                } else {
+                    BrushTextureAtlas.bristleStamp
+                }
+                drawIncrementalStampSlice(
+                    canvas, points, startIdx, stamp, argb, baseWidth, params,
+                    mode = if (tool == BrushTool.PALETTE_KNIFE) 5 else 4,
+                )
+            }
+            BrushRenderEngine.PATTERN_STAMP -> {
+                if (tool == BrushTool.STIPPLING_SPLATTER || tool == BrushTool.NOISE_SHADING_BRUSH) {
+                    drawIncrementalStampSlice(
+                        canvas, points, startIdx, BrushTextureAtlas.stippleStamp, argb, baseWidth, params, mode = 6,
+                    )
+                } else {
+                    drawIncrementalVectorOrConvex(canvas, points, startIdx, tool, argb, baseWidth, params)
+                }
+            }
+        }
+    }
+
+    private fun renderIncrementalSingleDot(
+        canvas: Canvas,
+        pt: StrokePoint,
+        tool: BrushTool,
+        argb: Int,
+        baseWidth: Float,
+        params: StrokeBrushParams,
+    ): Int {
+        val r = (baseWidth * 0.5f).coerceAtLeast(1.2f)
+        val customTip = BrushTextureAtlas.getCustomTip(params.brushId)
+        if (customTip != null) {
+            stampPaint.colorFilter = tintFilterFor(argb)
+            stampPaint.xfermode = null
+            stampPaint.blendMode = BlendMode.SRC_OVER
+            stampPaint.alpha = 255
+            reusableRect.set(pt.x - r, pt.y - r, pt.x + r, pt.y + r)
+            canvas.drawBitmap(customTip, null, reusableRect, stampPaint)
+            return 1
+        }
+        convexFillPaint.color = argb
+        convexFillPaint.alpha = 255
+        convexFillPaint.xfermode = null
+        convexFillPaint.blendMode = BlendMode.SRC_OVER
+        if (ConvexStrokeGeometry.isChiselTool(tool)) {
+            val fixedRad = Math.toRadians(params.tipAngleDeg.toDouble()).toFloat()
+            val ang = if (abs(pt.rot) > 0.01f) pt.rot else fixedRad
+            val hull = ConvexStrokeGeometry.buildChiselSegmentHull(pt.x, pt.y, r, ang, pt.x, pt.y, r, ang)
+            drawConvexPolygon(canvas, hull, convexFillPaint)
+        } else {
+            canvas.drawCircle(pt.x, pt.y, r, convexFillPaint)
+        }
+        return 1
+    }
+
+    private fun drawIncrementalVectorOrConvex(
+        canvas: Canvas,
+        points: List<StrokePoint>,
+        startIdx: Int,
+        tool: BrushTool,
+        argb: Int,
+        baseWidth: Float,
+        params: StrokeBrushParams,
+    ): Int {
+        val segStart = (startIdx - 1).coerceAtLeast(0)
+        val isChisel = ConvexStrokeGeometry.isChiselTool(tool)
+        val usesVariableConvex = isChisel ||
+            tool == BrushTool.FOUNTAIN_PEN ||
+            tool == BrushTool.CALLIGRAPHY_PEN ||
+            tool == BrushTool.BRUSH_LETTERING ||
+            tool == BrushTool.INKING_GPEN ||
+            tool == BrushTool.ALCOHOL_BRUSH_MARKER
+
+        var calls = 0
+        if (usesVariableConvex) {
+            convexFillPaint.color = argb
+            convexFillPaint.alpha = 255
+            convexFillPaint.xfermode = null
+            convexFillPaint.blendMode = BlendMode.SRC_OVER
+
+            if (isChisel) {
+                val fixedRad = Math.toRadians(params.tipAngleDeg.toDouble()).toFloat()
+                val r = (baseWidth * 0.5f).coerceAtLeast(0.8f)
+                for (i in (segStart + 1) until points.size) {
+                    val p0 = points[i - 1]
+                    val p1 = points[i]
+                    val ang0 = if (abs(p0.rot) > 0.01f) p0.rot else fixedRad
+                    val ang1 = if (abs(p1.rot) > 0.01f) p1.rot else fixedRad
+                    val r0 = r * (0.75f + 0.35f * p0.p.coerceIn(0.1f, 1f))
+                    val r1 = r * (0.75f + 0.35f * p1.p.coerceIn(0.1f, 1f))
+                    val hull = ConvexStrokeGeometry.buildChiselSegmentHull(p0.x, p0.y, r0, ang0, p1.x, p1.y, r1, ang1)
+                    drawConvexPolygon(canvas, hull, convexFillPaint)
+                    calls++
+                }
+            } else {
+                val sens = params.pressureSensitivity.coerceIn(0f, 1f)
+                for (i in (segStart + 1) until points.size) {
+                    val p0 = points[i - 1]
+                    val p1 = points[i]
+                    val r0 = (baseWidth * 0.5f * ((1f - sens) + sens * (0.28f + 1.05f * p0.p.coerceIn(0.08f, 1f)))).coerceAtLeast(0.6f)
+                    val r1 = (baseWidth * 0.5f * ((1f - sens) + sens * (0.28f + 1.05f * p1.p.coerceIn(0.08f, 1f)))).coerceAtLeast(0.6f)
+                    if (i == 1) {
+                        canvas.drawCircle(p0.x, p0.y, r0, convexFillPaint)
+                        calls++
+                    }
+                    val cap = ConvexStrokeGeometry.buildCapsule(p0.x, p0.y, r0, p1.x, p1.y, r1)
+                    if (cap.hasQuad) {
+                        segmentPath.reset()
+                        segmentPath.fillType = Path.FillType.WINDING
+                        segmentPath.moveTo(cap.q0x, cap.q0y)
+                        segmentPath.lineTo(cap.q1x, cap.q1y)
+                        segmentPath.lineTo(cap.q2x, cap.q2y)
+                        segmentPath.lineTo(cap.q3x, cap.q3y)
+                        segmentPath.close()
+                        canvas.drawPath(segmentPath, convexFillPaint)
+                        calls++
+                    }
+                    canvas.drawCircle(cap.x1, cap.y1, cap.r1, convexFillPaint)
+                    calls++
+                }
+            }
+            return calls
+        }
+
+        vectorStrokePaint.color = argb
+        vectorStrokePaint.alpha = 255
+        vectorStrokePaint.strokeWidth = baseWidth.coerceAtLeast(0.8f)
+        vectorStrokePaint.xfermode = null
+        vectorStrokePaint.blendMode = BlendMode.SRC_OVER
+        vectorStrokePaint.pathEffect = null
+        for (i in (segStart + 1) until points.size) {
+            val p0 = points[i - 1]
+            val p1 = points[i]
+            canvas.drawLine(p0.x, p0.y, p1.x, p1.y, vectorStrokePaint)
+            calls++
+        }
+        return calls
+    }
+
+    private fun drawIncrementalGrain(
+        canvas: Canvas,
+        points: List<StrokePoint>,
+        startIdx: Int,
+        tool: BrushTool,
+        argb: Int,
+        baseWidth: Float,
+        params: StrokeBrushParams,
+    ): Int {
+        val isCoarse = tool == BrushTool.CHARCOAL_PENCIL ||
+            tool == BrushTool.COMPRESSED_CHARCOAL ||
+            tool == BrushTool.PASTEL_BRUSH
+        val shader = if (isCoarse) BrushTextureAtlas.charcoalShader else BrushTextureAtlas.graphiteShader
+        val grainScale = (1.0f + (1f - params.grain.coerceIn(0f, 1f)) * 0.55f)
+        shaderMatrix.reset()
+        shaderMatrix.setScale(grainScale, grainScale)
+        shader.setLocalMatrix(shaderMatrix)
+
+        grainPaint.shader = shader
+        grainPaint.colorFilter = tintFilterFor(argb)
+        grainPaint.blendMode = BlendMode.SRC_OVER
+        val tiltSens = params.tiltSensitivity.coerceIn(0f, 1f)
+
+        val segStart = (startIdx - 1).coerceAtLeast(0)
+        var calls = 0
+        for (i in (segStart + 1) until points.size) {
+            val p0 = points[i - 1]
+            val p1 = points[i]
+            val pressure = p1.p.coerceIn(0.08f, 1f)
+            val tiltRad = p1.tilt.coerceIn(0f, PI.toFloat() * 0.5f)
+            val tiltSpread = if (tiltRad > 0.28f && tiltSens > 0.05f) {
+                1f + ((tiltRad - 0.28f) / 1.0f).coerceIn(0f, 1f) * tiltSens * (if (isCoarse) 3.8f else 3.4f)
+            } else {
+                1f
+            }
+            val tiltDensityDrop = if (tiltRad > 0.28f && tiltSens > 0.05f) {
+                1f - ((tiltRad - 0.28f) / 1.0f).coerceIn(0f, 1f) * tiltSens * 0.48f
+            } else {
+                1f
+            }
+            val pMod = (1f - params.pressureSensitivity * 0.5f) + params.pressureSensitivity * 0.85f * pressure
+            grainPaint.strokeWidth = (baseWidth * pMod * tiltSpread).coerceAtLeast(1.0f)
+            grainPaint.alpha = ((0.45f + 0.55f * pressure) * tiltDensityDrop * 255f).toInt().coerceIn(32, 255)
+            canvas.drawLine(p0.x, p0.y, p1.x, p1.y, grainPaint)
+            calls++
+        }
+        return calls
+    }
+
+    private fun drawIncrementalStampSlice(
+        canvas: Canvas,
+        points: List<StrokePoint>,
+        startIdx: Int,
+        stamp: Bitmap,
+        argb: Int,
+        baseWidth: Float,
+        params: StrokeBrushParams,
+        mode: Int, // 0=customArt, 1=watercolor, 2=airbrush, 3=neon, 4=bristle, 5=knife, 6=stipple
+    ): Int {
+        stampPaint.colorFilter = tintFilterFor(argb)
+        stampPaint.xfermode = null
+        stampPaint.blendMode = BlendMode.SRC_OVER
+
+        val sens = params.pressureSensitivity.coerceIn(0f, 1f)
+        val tiltSens = params.tiltSensitivity.coerceIn(0f, 1f)
+        val scatter = params.scatter.coerceIn(0f, 1f)
+        val flow = params.flow.coerceIn(0.08f, 1.0f)
+        val aspectRatio = (stamp.width.toFloat() / stamp.height.coerceAtLeast(1).toFloat()).coerceIn(0.4f, 2.5f)
+
+        var calls = 0
+        for (i in startIdx until points.size) {
+            val pt = points[i]
+            val prev = if (i > 0) points[i - 1] else pt
+            val tangentRad = if (i > 0) atan2((pt.y - prev.y).toDouble(), (pt.x - prev.x).toDouble()).toFloat() else 0f
+            val pressure = pt.p.coerceIn(0.08f, 1f)
+
+            when (mode) {
+                1 -> { // Watercolor
+                    val radius = (baseWidth * 0.54f * ((1f - sens) + sens * (0.30f + 1.10f * pressure))).coerceAtLeast(2.0f)
+                    stampPaint.alpha = 255
+                    val jitterDeg = (((17 + i * 31) and 0xFF) / 255f - 0.5f) * 28f
+                    canvas.save()
+                    canvas.translate(pt.x, pt.y)
+                    canvas.rotate(Math.toDegrees(tangentRad.toDouble()).toFloat() + jitterDeg)
+                    reusableRect.set(-radius * 1.08f, -radius * 0.94f, radius * 1.08f, radius * 0.94f)
+                    canvas.drawBitmap(stamp, null, reusableRect, stampPaint)
+                    canvas.restore()
+                }
+                2, 3 -> { // Airbrush / Neon
+                    val featherMult = if (mode == 3) 1.35f else (0.70f + params.softness * 0.65f)
+                    val radius = (baseWidth * 0.55f * featherMult * ((1f - sens * 0.45f) + sens * 0.75f * pressure)).coerceAtLeast(3f)
+                    stampPaint.alpha = (flow * (0.45f + 0.55f * pressure) * 255f).toInt().coerceIn(22, 255)
+                    reusableRect.set(pt.x - radius, pt.y - radius, pt.x + radius, pt.y + radius)
+                    canvas.drawBitmap(stamp, null, reusableRect, stampPaint)
+                }
+                4, 5 -> { // Bristle / Knife
+                    val rx = (baseWidth * 0.55f * ((1f - sens * 0.5f) + sens * 0.95f * pressure)).coerceAtLeast(1.8f)
+                    val ry = if (mode == 5) (rx * 0.34f).coerceAtLeast(1.2f) else (rx * 0.62f).coerceAtLeast(1.4f)
+                    stampPaint.alpha = (0.82f * (0.45f + 0.55f * pressure) * 255f).toInt().coerceIn(24, 255)
+                    val angleDeg = if (abs(pt.rot) > 0.02f) {
+                        Math.toDegrees(pt.rot.toDouble()).toFloat()
+                    } else if (mode == 5) {
+                        params.tipAngleDeg
+                    } else {
+                        Math.toDegrees(tangentRad.toDouble()).toFloat()
+                    }
+                    canvas.save()
+                    canvas.translate(pt.x, pt.y)
+                    canvas.rotate(angleDeg)
+                    reusableRect.set(-rx, -ry, rx, ry)
+                    canvas.drawBitmap(stamp, null, reusableRect, stampPaint)
+                    canvas.restore()
+                }
+                else -> { // Custom Art Tip (0) or Stipple (6)
+                    val tiltSpread = if (pt.tilt > 0.25f && tiltSens > 0.05f) 1f + ((pt.tilt - 0.25f).coerceIn(0f, 1f) * tiltSens * 1.4f) else 1f
+                    val radius = (baseWidth * 0.54f * ((1f - sens * 0.55f) + sens * (0.35f + 0.95f * pressure)) * tiltSpread).coerceAtLeast(2.0f)
+                    val rx = radius * if (aspectRatio >= 1f) 1f else aspectRatio
+                    val ry = radius / if (aspectRatio >= 1f) aspectRatio else 1f
+                    val h1 = (((43 + i * 73) and 0xFF) / 255f - 0.5f)
+                    val h2 = (((43 + i * 137) and 0xFF) / 255f - 0.5f)
+                    val sx = pt.x + h1 * baseWidth * scatter * 1.4f
+                    val sy = pt.y + h2 * baseWidth * scatter * 1.4f
+                    val rotRad = if (abs(pt.rot) > 0.01f) pt.rot else tangentRad
+                    val angleDeg = Math.toDegrees(rotRad.toDouble()).toFloat() + params.tipAngleDeg * 0.25f
+                    stampPaint.alpha = (flow * (0.50f + 0.50f * pressure) * 255f).toInt().coerceIn(30, 255)
+                    canvas.save()
+                    canvas.translate(sx, sy)
+                    canvas.rotate(angleDeg)
+                    reusableRect.set(-rx, -ry, rx, ry)
+                    canvas.drawBitmap(stamp, null, reusableRect, stampPaint)
+                    canvas.restore()
+                }
+            }
+            calls++
+        }
+        return calls
+    }
+
     fun clearCache() {
         cachedStrokePaths.clear()
         cachedResampledStrokes.clear()

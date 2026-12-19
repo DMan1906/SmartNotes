@@ -58,7 +58,7 @@ data class LassoTransform(
             abs(rotationDeg) < 1e-2f
 
     val uniformWidthScale: Float
-        get() = sqrt(abs(scaleX * scaleY)).coerceIn(0.15f, 8.0f)
+        get() = ((abs(scaleX) + abs(scaleY)) * 0.5f).coerceIn(0.15f, 10.0f)
 
     fun transformPoint(x: Float, y: Float): Pair<Float, Float> {
         val sx = (x - pivotX) * scaleX
@@ -127,7 +127,7 @@ sealed interface LassoDownResult {
  *   4. Outside `selectionBounds` -> confirm & deselect (`IDLE`)
  */
 class LassoSelectionController(
-    val handleHitRadiusDp: Float = 24f,
+    val handleHitRadiusDp: Float = 28f,
     val rotateHandleOffsetDp: Float = 34f,
     val rotateSnapToleranceDeg: Float = 4f,
 ) {
@@ -492,7 +492,7 @@ class LassoSelectionController(
                 }
                 pt.copy(x = fx, y = fy, rot = pt.rot + rotRad)
             }
-            val newWidth = (stroke.baseWidth * transform.uniformWidthScale).coerceIn(0.5f, 120f)
+            val newWidth = (stroke.baseWidth * transform.uniformWidthScale).coerceIn(0.5f, 300f)
             return stroke.copy(
                 baseWidth = newWidth,
                 points = bakedPoints,

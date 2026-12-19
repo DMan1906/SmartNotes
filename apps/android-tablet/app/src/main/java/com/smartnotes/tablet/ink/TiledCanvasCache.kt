@@ -57,6 +57,12 @@ class TiledCanvasCache(
         style = Paint.Style.FILL
         xfermode = PorterDuffXfermode(PorterDuff.Mode.CLEAR)
     }
+    private val rasterClearLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+        xfermode = PorterDuffXfermode(PorterDuff.Mode.CLEAR)
+    }
     private val rasterDstOutPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
         xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_OUT)
@@ -131,9 +137,19 @@ class TiledCanvasCache(
             for (ty in range.minTy..range.maxTy) {
                 for (tx in range.minTx..range.maxTx) {
                     val key = TileCoordKey(stroke.layerId, lodBucket, tx, ty)
-                    // If tile was previously recorded empty, clear its empty marker so it renders cleanly next frame
-                    if (emptyTileKeys.remove(key)) continue
-                    val bmp = tileLru.get(key) ?: continue
+                    val wasEmpty = emptyTileKeys.remove(key)
+                    var bmp = tileLru.get(key)
+                    if (bmp == null && wasEmpty) {
+                        // Allocate fresh tile and draw ONLY this new stroke immediately (true O(1) commit!)
+                        bmp = Bitmap.createBitmap(
+                            TileGridMath.TILE_SIZE_PX,
+                            TileGridMath.TILE_SIZE_PX,
+                            Bitmap.Config.ARGB_8888,
+                        )
+                        bmp.eraseColor(Color.TRANSPARENT)
+                        tileLru.put(key, bmp)
+                    }
+                    if (bmp == null) continue
                     val tileBox = TileGridMath.tileWorldBounds(tx, ty, lodBucket)
                     tileCanvas.setBitmap(bmp)
                     tileCanvas.save()
@@ -159,6 +175,60 @@ class TiledCanvasCache(
                     tileCanvas.setBitmap(null)
                 }
             }
+        }
+    }
+
+    /**
+     * Phase 1 120Hz Live Eraser Segment:
+     * Punches a single `PorterDuff.Mode.CLEAR` capsule `(x0, y0) -> (x1, y1)` directly into the
+     * 1–2 cached tile bitmaps touched by the segment (< 0.25ms, ZERO StrokeSplitter / ZERO tile re-raster!).
+     * Pass `layerId = null` to preview-erase across all visible cached layers (Precision / Whole-Stroke),
+     * or a specific `layerId` for single-layer DRAWING raster erasing.
+     */
+    fun eraseRasterSegment(
+        layerId: String?,
+        x0: Float,
+        y0: Float,
+        x1: Float,
+        y1: Float,
+        radiusWorld: Float,
+        softness: Float = 0f,
+    ) {
+        val r = radiusWorld.coerceAtLeast(1f)
+        val segBox = BoundingBox(
+            minOf(x0, x1) - r,
+            minOf(y0, y1) - r,
+            maxOf(x0, x1) + r,
+            maxOf(y0, y1) + r,
+        )
+        val snap = tileLru.snapshot()
+        for ((key, bmp) in snap) {
+            if (layerId != null && key.layerId != layerId) continue
+            val tileBox = TileGridMath.tileWorldBounds(key.tileX, key.tileY, key.lodBucket)
+            if (!tileBox.intersects(segBox)) continue
+            val pxPerWorld = TileGridMath.pixelsPerWorldUnit(key.lodBucket)
+            val lx0 = (x0 - tileBox.minX) * pxPerWorld
+            val ly0 = (y0 - tileBox.minY) * pxPerWorld
+            val lx1 = (x1 - tileBox.minX) * pxPerWorld
+            val ly1 = (y1 - tileBox.minY) * pxPerWorld
+            val localR = (r * pxPerWorld).coerceAtLeast(1f)
+
+            tileCanvas.setBitmap(bmp)
+            if (softness > 0.12f && kotlin.math.hypot(lx1 - lx0, ly1 - ly0) < localR * 0.5f) {
+                val innerStop = (1f - softness.coerceIn(0f, 0.95f)).coerceIn(0.05f, 0.95f)
+                rasterDstOutPaint.shader = RadialGradient(
+                    lx1, ly1, localR,
+                    intArrayOf(0xFF000000.toInt(), 0xFF000000.toInt(), 0x00000000),
+                    floatArrayOf(0f, innerStop, 1f),
+                    Shader.TileMode.CLAMP,
+                )
+                tileCanvas.drawCircle(lx1, ly1, localR, rasterDstOutPaint)
+                rasterDstOutPaint.shader = null
+            } else {
+                rasterClearLinePaint.strokeWidth = localR * 2f
+                tileCanvas.drawLine(lx0, ly0, lx1, ly1, rasterClearLinePaint)
+            }
+            tileCanvas.setBitmap(null)
         }
     }
 

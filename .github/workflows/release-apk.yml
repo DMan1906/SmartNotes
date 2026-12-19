@@ -62,7 +62,7 @@ jobs:
             echo "should_release=true" >> "$GITHUB_OUTPUT"
           else
             echo "tag=" >> "$GITHUB_OUTPUT"
-            echo "version_name=0.6.1-ci.${RUN_NUM}" >> "$GITHUB_OUTPUT"
+            echo "version_name=0.6.2-ci.${RUN_NUM}" >> "$GITHUB_OUTPUT"
             echo "version_code=$(( 600 + RUN_NUM ))" >> "$GITHUB_OUTPUT"
             echo "should_release=false" >> "$GITHUB_OUTPUT"
           fi

@@ -150,6 +150,50 @@ object StrokeSplitter {
     }
 
     /**
+     * Fast short-circuit intersection test for Whole-Stroke Eraser (Phase 2 commit).
+     * Rejects non-overlapping segments immediately via AABB before quadratic math.
+     */
+    fun intersectsEraserPath(
+        stroke: VectorStroke,
+        eraserPoints: List<StrokePoint>,
+        eraserRadius: Float,
+    ): Boolean {
+        if (eraserPoints.isEmpty() || stroke.points.isEmpty()) return false
+        val r = (eraserRadius + stroke.baseWidth * 0.4f).coerceAtLeast(1f)
+        val eraserBox = BoundingBox.fromPoints(eraserPoints).expandBy(r)
+        if (!stroke.bbox.intersects(eraserBox)) return false
+        val rSq = r * r
+        val centers = buildDenseEraserCenters(eraserPoints, maxStep = (r * 0.6f).coerceAtLeast(3.0f))
+        if (stroke.points.size == 1) {
+            val p = stroke.points[0]
+            return centers.any { (cx, cy) ->
+                val dx = p.x - cx
+                val dy = p.y - cy
+                dx * dx + dy * dy <= rSq
+            }
+        }
+        for (i in 0 until stroke.points.lastIndex) {
+            val a = stroke.points[i]
+            val b = stroke.points[i + 1]
+            val segMinX = minOf(a.x, b.x) - r
+            val segMaxX = maxOf(a.x, b.x) + r
+            val segMinY = minOf(a.y, b.y) - r
+            val segMaxY = maxOf(a.y, b.y) + r
+            val dx = b.x - a.x
+            val dy = b.y - a.y
+            val lenSq = dx * dx + dy * dy
+            for ((cx, cy) in centers) {
+                if (cx < segMinX || cx > segMaxX || cy < segMinY || cy > segMaxY) continue
+                val t = if (lenSq > 1e-6f) (((cx - a.x) * dx + (cy - a.y) * dy) / lenSq).coerceIn(0f, 1f) else 0f
+                val px = a.x + dx * t - cx
+                val py = a.y + dy * t - cy
+                if (px * px + py * py <= rSq) return true
+            }
+        }
+        return false
+    }
+
+    /**
      * Densifies a geometric shape contour into uniform segments of at most [maxStep] world units,
      * optionally closing the polygon ring if the last vertex does not match the first.
      */
@@ -232,9 +276,26 @@ object StrokeSplitter {
             }
         }
 
+        val minCx = cx - radius
+        val maxCx = cx + radius
+        val minCy = cy - radius
+        val maxCy = cy + radius
+
         for (i in 0 until points.lastIndex) {
             val a = points[i]
             val b = points[i + 1]
+
+            // Fast AABB reject per segment before quadratic circle math
+            if ((a.x < minCx && b.x < minCx) ||
+                (a.x > maxCx && b.x > maxCx) ||
+                (a.y < minCy && b.y < minCy) ||
+                (a.y > maxCy && b.y > maxCy)
+            ) {
+                appendDistinct(current, a)
+                appendDistinct(current, b)
+                continue
+            }
+
             val dx = b.x - a.x
             val dy = b.y - a.y
             val fx = a.x - cx
