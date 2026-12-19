@@ -1,0 +1,29 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Android 13+ Material You Monochrome Themed Icon (inside 66dp safe zone) -->
+    <group
+        android:scaleX="0.72"
+        android:scaleY="0.72"
+        android:pivotX="54"
+        android:pivotY="54">
+
+        <path
+            android:pathData="M22,66 C22,50 38,44 54,54 C70,64 86,58 86,42 C86,30 74,25 63,31"
+            android:strokeWidth="7.5"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round"
+            android:strokeColor="#FFFFFF" />
+
+        <path
+            android:pathData="M54,19 L70,48 L59,74 L49,74 L38,48 Z"
+            android:fillColor="#FFFFFF" />
+
+        <path
+            android:pathData="M54,84 m-3.6,0 a3.6,3.6 0 1,0 7.2,0 a3.6,3.6 0 1,0 -7.2,0"
+            android:fillColor="#FFFFFF" />
+    </group>
+</vector>

@@ -1,0 +1,75 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Scaled safely inside the 66dp Adaptive Icon safe zone -->
+    <group
+        android:scaleX="0.76"
+        android:scaleY="0.76"
+        android:pivotX="54"
+        android:pivotY="54">
+
+        <!-- Layered Infinity / Endless Canvas Back Ribbon -->
+        <path
+            android:pathData="M86,42 C86,58 70,64 54,54 C38,44 22,50 22,66 C22,78 34,83 45,77"
+            android:strokeWidth="7.5"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round"
+            android:strokeAlpha="0.45"
+            android:strokeColor="#8B5CF6" />
+
+        <!-- Primary Electric Violet to Cyan Infinity Ribbon -->
+        <path
+            android:pathData="M22,66 C22,50 38,44 54,54 C70,64 86,58 86,42 C86,30 74,25 63,31"
+            android:strokeWidth="7.5"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round">
+            <aapt:attr name="android:strokeColor">
+                <gradient
+                    android:startX="22"
+                    android:startY="68"
+                    android:endX="86"
+                    android:endY="30"
+                    android:type="linear">
+                    <item android:color="#8B5CF6" android:offset="0.0" />
+                    <item android:color="#6366F1" android:offset="0.52" />
+                    <item android:color="#38BDF8" android:offset="1.0" />
+                </gradient>
+            </aapt:attr>
+        </path>
+
+        <!-- Precision Geometric Stylus Nib -->
+        <path android:pathData="M54,19 L70,48 L59,74 L49,74 L38,48 Z">
+            <aapt:attr name="android:fillColor">
+                <gradient
+                    android:startX="54"
+                    android:startY="19"
+                    android:endX="54"
+                    android:endY="74"
+                    android:type="linear">
+                    <item android:color="#FFFFFF" android:offset="0.0" />
+                    <item android:color="#E0E7FF" android:offset="0.55" />
+                    <item android:color="#A78BFA" android:offset="1.0" />
+                </gradient>
+            </aapt:attr>
+        </path>
+
+        <!-- Nib Split Slit & Breather Hole -->
+        <path
+            android:pathData="M54,19 L54,48"
+            android:strokeWidth="2.4"
+            android:strokeColor="#0D0E12"
+            android:strokeLineCap="round" />
+        <path
+            android:pathData="M54,47 m-3.6,0 a3.6,3.6 0 1,0 7.2,0 a3.6,3.6 0 1,0 -7.2,0"
+            android:fillColor="#0D0E12" />
+
+        <!-- Electric Cyan Precision Tip Spark -->
+        <path
+            android:pathData="M54,84 m-3.6,0 a3.6,3.6 0 1,0 7.2,0 a3.6,3.6 0 1,0 -7.2,0"
+            android:fillColor="#38BDF8" />
+    </group>
+</vector>

@@ -48,11 +48,13 @@ jobs:
         shell: bash
         run: |
           TAG="${{ github.ref_type == 'tag' && github.ref_name || inputs.release_tag }}"
+          RUN_NUM="${GITHUB_RUN_NUMBER:-1}"
           if [[ -n "$TAG" ]]; then
             CLEAN="${TAG#v}"
             IFS='.' read -r MAJ MIN PAT <<< "${CLEAN%%-*}"
             MAJ="${MAJ:-0}"; MIN="${MIN:-0}"; PAT="${PAT:-0}"
-            VCODE=$(( MAJ * 10000 + MIN * 100 + PAT ))
+            SEMVER_CODE=$(( MAJ * 10000 + MIN * 100 + PAT ))
+            VCODE=$(( SEMVER_CODE > RUN_NUM ? SEMVER_CODE : RUN_NUM ))
             if (( VCODE < 1 )); then VCODE=1; fi
             echo "tag=$TAG" >> "$GITHUB_OUTPUT"
             echo "version_name=$CLEAN" >> "$GITHUB_OUTPUT"
@@ -60,8 +62,8 @@ jobs:
             echo "should_release=true" >> "$GITHUB_OUTPUT"
           else
             echo "tag=" >> "$GITHUB_OUTPUT"
-            echo "version_name=0.4.0-ci.${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
-            echo "version_code=$(( 400 + GITHUB_RUN_NUMBER ))" >> "$GITHUB_OUTPUT"
+            echo "version_name=0.6.1-ci.${RUN_NUM}" >> "$GITHUB_OUTPUT"
+            echo "version_code=$(( 600 + RUN_NUM ))" >> "$GITHUB_OUTPUT"
             echo "should_release=false" >> "$GITHUB_OUTPUT"
           fi
 
@@ -94,11 +96,23 @@ jobs:
             -PversionName="${{ steps.version.outputs.version_name }}" \
             -PversionCode="${{ steps.version.outputs.version_code }}"
 
-      - name: Prepare Versioned APK Artifact
+      - name: Prepare & Verify Signed Versioned APK Artifact
         shell: bash
         run: |
           mkdir -p release-artifacts
-          SRC_APK=$(ls apps/android-tablet/app/build/outputs/apk/github/release/*.apk | head -n 1)
+          SRC_APK=$(find apps/android-tablet/app/build/outputs/apk/github/release -maxdepth 1 -type f -name "*.apk" ! -name "*-unsigned.apk" | head -n 1)
+          if [[ -z "$SRC_APK" || ! -f "$SRC_APK" ]]; then
+            echo "ERROR: Signed release APK not found (refusing unsigned APK)!"
+            exit 1
+          fi
+          # Verify ZIP magic bytes (504b0304) and minimum size > 1 MB
+          MAGIC=$(od -An -tx1 -N4 "$SRC_APK" | tr -d ' \n')
+          SIZE=$(stat -c%s "$SRC_APK")
+          echo "Verified APK: $SRC_APK (size=${SIZE} bytes, magic=${MAGIC})"
+          if [[ "$MAGIC" != "504b0304" || "$SIZE" -lt 1000000 ]]; then
+            echo "ERROR: APK failed binary integrity check!"
+            exit 1
+          fi
           OUT_APK="release-artifacts/SmartNotes-v${{ steps.version.outputs.version_name }}-github.apk"
           cp "$SRC_APK" "$OUT_APK"
           ls -lh "$OUT_APK"

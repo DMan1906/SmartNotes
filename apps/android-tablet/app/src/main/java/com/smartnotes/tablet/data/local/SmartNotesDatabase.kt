@@ -52,6 +52,9 @@ interface SmartNotesDao {
     @Query("UPDATE documents SET tagsCsv = :tagsCsv, updatedAt = :updatedAt WHERE id = :id")
     suspend fun updateTags(id: String, tagsCsv: String, updatedAt: Long)
 
+    @Query("UPDATE documents SET ocrSearchText = :text, updatedAt = :updatedAt WHERE id = :id")
+    suspend fun updateOcrSearchText(id: String, text: String, updatedAt: Long)
+
     @Query("UPDATE documents SET isTrashed = 1, trashedAt = :now WHERE id = :id")
     suspend fun moveToTrash(id: String, now: Long)
 

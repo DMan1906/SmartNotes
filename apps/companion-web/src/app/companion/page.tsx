@@ -133,8 +133,21 @@ export default function CompanionDockPage() {
 
   return (
     <main className="mx-auto max-w-xl px-5 py-8">
-      <h1 className="text-2xl font-semibold text-slate-50">Companion Dock & Camera Drop</h1>
-      <p className="mt-1 text-xs text-slate-400">{statusMsg}</p>
+      <header className="flex items-center gap-3">
+        <a href="/" className="shrink-0">
+          <img
+            src="/icon.svg"
+            alt="Smart Notes Logo"
+            width={40}
+            height={40}
+            className="h-10 w-10 rounded-xl border border-violet-500/30"
+          />
+        </a>
+        <div>
+          <h1 className="text-xl font-semibold text-slate-50">Companion Dock & Pairing QR</h1>
+          <p className="mt-0.5 text-xs text-slate-400">{statusMsg}</p>
+        </div>
+      </header>
 
       {!connected && (
         <div className="mt-5 space-y-3 rounded-2xl border border-white/10 bg-[#181A22] p-4">

@@ -36,6 +36,26 @@ const EnvSchema = z.object({
 
 export type AppConfig = z.infer<typeof EnvSchema>;
 
+/**
+ * Supports standard Dokploy env aliases (`CORS_ORIGINS`, `S3_ACCESS_KEY`, `S3_SECRET_KEY`, `JWT_SECRET`)
+ * while preserving 100% backward compatibility with existing environment keys.
+ */
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
-  return EnvSchema.parse(env);
+  const normalized: NodeJS.ProcessEnv = { ...env };
+  if (!normalized.CORS_ORIGIN && normalized.CORS_ORIGINS) {
+    normalized.CORS_ORIGIN = normalized.CORS_ORIGINS;
+  }
+  if (!normalized.S3_ACCESS_KEY_ID && normalized.S3_ACCESS_KEY) {
+    normalized.S3_ACCESS_KEY_ID = normalized.S3_ACCESS_KEY;
+  }
+  if (!normalized.S3_SECRET_ACCESS_KEY && normalized.S3_SECRET_KEY) {
+    normalized.S3_SECRET_ACCESS_KEY = normalized.S3_SECRET_KEY;
+  }
+  if (!normalized.JWT_ACCESS_SECRET && normalized.JWT_SECRET) {
+    normalized.JWT_ACCESS_SECRET = normalized.JWT_SECRET;
+  }
+  if (!normalized.JWT_REFRESH_SECRET && normalized.JWT_SECRET) {
+    normalized.JWT_REFRESH_SECRET = `${normalized.JWT_SECRET}_refresh`;
+  }
+  return EnvSchema.parse(normalized);
 }

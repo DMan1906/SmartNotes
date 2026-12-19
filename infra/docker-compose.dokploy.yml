@@ -1,0 +1,222 @@
+name: smart-notes-dokploy
+
+# Production Docker Compose tailored for Dokploy + Traefik SSL/WSS:
+# - ZERO host `ports:` bindings (avoids VPS port collisions; Dokploy Domains routes directly via `dokploy-network`).
+# - External S3-compatible storage (Alarik / Cloudflare R2 / MinIO / AWS S3) configured via `.env`.
+# - Optional bundled MinIO isolated strictly under `profiles: ["local-s3"]`.
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-smartnotes}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change_me_pg_password}
+      POSTGRES_DB: ${POSTGRES_DB:-smartnotes}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./postgres/init.sql:/docker-entrypoint-initdb.d/00-init.sql:ro
+    networks:
+      - smartnotes-internal
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-smartnotes} -d ${POSTGRES_DB:-smartnotes}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    deploy:
+      resources:
+        limits:
+          memory: 1024M
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "192mb", "--maxmemory-policy", "allkeys-lru"]
+    volumes:
+      - redis_data:/data
+    networks:
+      - smartnotes-internal
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+
+  # Optional local S3 container — enabled ONLY if running `--profile local-s3`
+  minio:
+    image: minio/minio:latest
+    profiles: ["local-s3"]
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${S3_ACCESS_KEY:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${S3_SECRET_KEY:-change_me_minio_secret}
+    expose:
+      - "9000"
+      - "9001"
+    volumes:
+      - minio_data:/data
+    networks:
+      - smartnotes-internal
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+
+  minio-init:
+    image: minio/mc:latest
+    profiles: ["local-s3"]
+    depends_on:
+      minio:
+        condition: service_healthy
+    environment:
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY:-minioadmin}
+      S3_SECRET_KEY: ${S3_SECRET_KEY:-change_me_minio_secret}
+      S3_BUCKET: ${S3_BUCKET:-smart-notes-blobs}
+    networks:
+      - smartnotes-internal
+    entrypoint: >
+      /bin/sh -c "
+      mc alias set local http://minio:9000 $${S3_ACCESS_KEY} $${S3_SECRET_KEY} &&
+      mc mb --ignore-existing local/$${S3_BUCKET} &&
+      exit 0
+      "
+
+  ai-worker:
+    build:
+      context: ../services/ai-worker
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql://${POSTGRES_USER:-smartnotes}:${POSTGRES_PASSWORD:-change_me_pg_password}@postgres:5432/${POSTGRES_DB:-smartnotes}}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379}
+      UVICORN_WORKERS: ${AI_WORKER_UVICORN_WORKERS:-2}
+      LLM_PROVIDER: ${LLM_PROVIDER:-openai_compatible}
+      LLM_BASE_URL: ${LLM_API_BASE_URL:-https://api.openai.com/v1}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_MODEL: ${LLM_TEXT_MODEL:-gpt-4o-mini}
+      LLM_VISION_MODEL: ${LLM_VISION_MODEL:-gpt-4o-mini}
+      EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-local_fallback}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-text-embedding-3-small}
+      OCR_PROVIDER: ${OCR_PROVIDER:-native}
+    expose:
+      - "8000"
+    networks:
+      - smartnotes-internal
+      - dokploy-network
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8000/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      start_period: 20s
+      retries: 10
+    deploy:
+      resources:
+        limits:
+          memory: 1536M
+
+  sync-backend:
+    build:
+      context: ..
+      dockerfile: services/sync-backend/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      ai-worker:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      SYNC_BACKEND_HOST: 0.0.0.0
+      SYNC_BACKEND_PORT: 4000
+      DATABASE_URL: ${DATABASE_URL:-postgresql://${POSTGRES_USER:-smartnotes}:${POSTGRES_PASSWORD:-change_me_pg_password}@postgres:5432/${POSTGRES_DB:-smartnotes}}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379}
+      STORAGE_ADAPTER: ${STORAGE_ADAPTER:-s3}
+      S3_ENDPOINT: ${S3_ENDPOINT:-https://s3.example.com}
+      S3_REGION: ${S3_REGION:-us-east-1}
+      S3_BUCKET: ${S3_BUCKET:-smart-notes-blobs}
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY:-change_me_access_key}
+      S3_SECRET_KEY: ${S3_SECRET_KEY:-change_me_secret_key}
+      S3_FORCE_PATH_STYLE: ${S3_FORCE_PATH_STYLE:-true}
+      JWT_SECRET: ${JWT_SECRET:-change_me_super_secret_jwt_key_min_32_characters_long}
+      JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:-${JWT_SECRET:-change_me_super_secret_jwt_key_min_32_characters_long}}
+      JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:-${JWT_SECRET:-change_me_super_secret_jwt_key_min_32_characters_long}_refresh}
+      CORS_ORIGINS: ${CORS_ORIGINS:-${PUBLIC_WEB_URL:-https://smartnotes.example.com}}
+      AI_WORKER_URL: http://ai-worker:8000
+    expose:
+      - "4000"
+    networks:
+      - smartnotes-internal
+      - dokploy-network
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:4000/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      start_period: 15s
+      retries: 10
+    deploy:
+      resources:
+        limits:
+          memory: 768M
+
+  companion-web:
+    build:
+      context: ..
+      dockerfile: apps/companion-web/Dockerfile
+      args:
+        NEXT_PUBLIC_WEB_URL: ${PUBLIC_WEB_URL:-https://smartnotes.example.com}
+        NEXT_PUBLIC_API_URL: ${PUBLIC_API_URL:-https://api.smartnotes.example.com}
+        NEXT_PUBLIC_WS_URL: ${PUBLIC_WS_URL:-wss://api.smartnotes.example.com}
+    restart: unless-stopped
+    depends_on:
+      sync-backend:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      PORT: 3000
+      NEXT_PUBLIC_WEB_URL: ${PUBLIC_WEB_URL:-https://smartnotes.example.com}
+      NEXT_PUBLIC_API_URL: ${PUBLIC_API_URL:-https://api.smartnotes.example.com}
+      NEXT_PUBLIC_WS_URL: ${PUBLIC_WS_URL:-wss://api.smartnotes.example.com}
+    expose:
+      - "3000"
+    networks:
+      - smartnotes-internal
+      - dokploy-network
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3000/api/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      start_period: 20s
+      retries: 10
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+
+volumes:
+  postgres_data:
+  redis_data:
+  minio_data:
+
+networks:
+  smartnotes-internal:
+    driver: bridge
+  dokploy-network:
+    external: true

@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 108 108" width="108" height="108" fill="none">
+  <!-- Monochrome foreground silhouette for Android 13+ Themed Icons (inside 66dp safe zone) -->
+  <path
+    d="M24 63 C24 50 38 45 54 54 C70 63 84 58 84 45 C84 35 74 31 64 36"
+    stroke="#FFFFFF"
+    stroke-width="6.5"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+  <path
+    d="M54 24 L67 49 L58 72 L50 72 L41 49 Z"
+    fill="#FFFFFF"
+  />
+  <circle cx="54" cy="80" r="3.4" fill="#FFFFFF"/>
+</svg>

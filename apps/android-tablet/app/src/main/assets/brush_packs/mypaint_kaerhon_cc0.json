@@ -1,0 +1,193 @@
+{
+  "packId": "mypaint_kaerhon_cc0",
+  "packName": "MyPaint Kaerhon (CC0)",
+  "author": "Kaerhon (CC0-1.0)",
+  "license": "CC0-1.0",
+  "brushes": [
+    {
+      "id": "mp_kaerhon_flat_wet",
+      "name": "Kaerhon Flat Wet Wash",
+      "packName": "MyPaint Kaerhon (CC0)",
+      "author": "Kaerhon (CC0)",
+      "license": "CC0-1.0",
+      "category": "WATERCOLOR",
+      "mappedTool": "watercolor_wash",
+      "tipKind": "WATERCOLOR_ORGANIC",
+      "grainKind": "cold_press",
+      "dualTextureStrength": 0.58,
+      "barrelRollRotation": true,
+      "baseWidth": 38.0,
+      "params": {
+        "brushId": "mp_kaerhon_flat_wet",
+        "opacity": 0.52,
+        "pressureSensitivity": 0.8,
+        "wetness": 0.92,
+        "softness": 0.48,
+        "grain": 0.45,
+        "flow": 0.62,
+        "spacing": 0.18
+      }
+    },
+    {
+      "id": "mp_kaerhon_airbrush_2x",
+      "name": "Kaerhon Airbrush 2x",
+      "packName": "MyPaint Kaerhon (CC0)",
+      "author": "Kaerhon (CC0)",
+      "license": "CC0-1.0",
+      "category": "ACRYLIC",
+      "mappedTool": "hard_airbrush",
+      "tipKind": "ROUND_SOFT",
+      "grainKind": "none",
+      "dualTextureStrength": 0.05,
+      "barrelRollRotation": false,
+      "baseWidth": 34.0,
+      "params": {
+        "brushId": "mp_kaerhon_airbrush_2x",
+        "opacity": 0.6,
+        "pressureSensitivity": 0.78,
+        "softness": 0.62,
+        "flow": 0.64,
+        "spacing": 0.18
+      }
+    },
+    {
+      "id": "mp_kaerhon_sketch_charcoal",
+      "name": "Kaerhon Sketch Charcoal",
+      "packName": "MyPaint Kaerhon (CC0)",
+      "author": "Kaerhon (CC0)",
+      "license": "CC0-1.0",
+      "category": "CHARCOAL",
+      "mappedTool": "charcoal_pencil",
+      "tipKind": "CHARCOAL_CHALK",
+      "grainKind": "charcoal",
+      "dualTextureStrength": 0.74,
+      "barrelRollRotation": true,
+      "baseWidth": 16.0,
+      "params": {
+        "brushId": "mp_kaerhon_sketch_charcoal",
+        "opacity": 0.84,
+        "pressureSensitivity": 0.84,
+        "tiltSensitivity": 0.88,
+        "grain": 0.8,
+        "spacing": 0.16,
+        "scatter": 0.14
+      }
+    },
+    {
+      "id": "mp_kaerhon_sumie",
+      "name": "Kaerhon Sumi-e Brush",
+      "packName": "MyPaint Kaerhon (CC0)",
+      "author": "Kaerhon (CC0)",
+      "license": "CC0-1.0",
+      "category": "INK_SUMI",
+      "mappedTool": "sumi_ink_brush",
+      "tipKind": "BRISTLE_FAN",
+      "grainKind": "cold_press",
+      "dualTextureStrength": 0.36,
+      "barrelRollRotation": true,
+      "baseWidth": 18.0,
+      "params": {
+        "brushId": "mp_kaerhon_sumie",
+        "opacity": 0.94,
+        "pressureSensitivity": 0.92,
+        "tiltSensitivity": 0.74,
+        "wetness": 0.42,
+        "grain": 0.32,
+        "taperStart": 0.25,
+        "taperEnd": 0.62,
+        "spacing": 0.14
+      }
+    },
+    {
+      "id": "mp_kaerhon_fine_liner",
+      "name": "Kaerhon Fine Ink Liner",
+      "packName": "MyPaint Kaerhon (CC0)",
+      "author": "Kaerhon (CC0)",
+      "license": "CC0-1.0",
+      "category": "INK_SUMI",
+      "mappedTool": "technical_pen",
+      "tipKind": "ROUND_SOFT",
+      "grainKind": "none",
+      "dualTextureStrength": 0.0,
+      "barrelRollRotation": false,
+      "baseWidth": 3.0,
+      "params": {
+        "brushId": "mp_kaerhon_fine_liner",
+        "opacity": 1.0,
+        "pressureSensitivity": 0.35,
+        "stabilizer": 0.38,
+        "spacing": 0.12
+      }
+    },
+    {
+      "id": "mp_kaerhon_acrylic_load",
+      "name": "Kaerhon Heavy Acrylic",
+      "packName": "MyPaint Kaerhon (CC0)",
+      "author": "Kaerhon (CC0)",
+      "license": "CC0-1.0",
+      "category": "ACRYLIC",
+      "mappedTool": "gouache_flat",
+      "tipKind": "BRISTLE_FAN",
+      "grainKind": "canvas",
+      "dualTextureStrength": 0.48,
+      "barrelRollRotation": true,
+      "baseWidth": 28.0,
+      "params": {
+        "brushId": "mp_kaerhon_acrylic_load",
+        "opacity": 0.95,
+        "pressureSensitivity": 0.8,
+        "tiltSensitivity": 0.72,
+        "wetness": 0.35,
+        "grain": 0.42,
+        "colorMix": 0.38,
+        "spacing": 0.14
+      }
+    },
+    {
+      "id": "mp_kaerhon_smudge_soft",
+      "name": "Kaerhon Soft Smudge",
+      "packName": "MyPaint Kaerhon (CC0)",
+      "author": "Kaerhon (CC0)",
+      "license": "CC0-1.0",
+      "category": "BLENDER",
+      "mappedTool": "smudge_blend",
+      "tipKind": "ROUND_SOFT",
+      "grainKind": "none",
+      "dualTextureStrength": 0.15,
+      "barrelRollRotation": false,
+      "baseWidth": 30.0,
+      "params": {
+        "brushId": "mp_kaerhon_smudge_soft",
+        "opacity": 0.4,
+        "pressureSensitivity": 0.76,
+        "softness": 0.78,
+        "wetness": 0.72,
+        "colorMix": 0.9,
+        "spacing": 0.18
+      }
+    },
+    {
+      "id": "mp_kaerhon_dry_sponge",
+      "name": "Kaerhon Dry Sponge",
+      "packName": "MyPaint Kaerhon (CC0)",
+      "author": "Kaerhon (CC0)",
+      "license": "CC0-1.0",
+      "category": "TEXTURE",
+      "mappedTool": "stippling_splatter",
+      "tipKind": "SPATTER_STIPPLE",
+      "grainKind": "charcoal",
+      "dualTextureStrength": 0.7,
+      "barrelRollRotation": true,
+      "baseWidth": 38.0,
+      "params": {
+        "brushId": "mp_kaerhon_dry_sponge",
+        "opacity": 0.74,
+        "pressureSensitivity": 0.75,
+        "grain": 0.74,
+        "flow": 0.72,
+        "spacing": 0.26,
+        "scatter": 0.46
+      }
+    }
+  ]
+}

@@ -30,6 +30,7 @@ export interface BuildAppOptions {
 
 export async function buildApp(opts: BuildAppOptions): Promise<FastifyInstance> {
   const app = Fastify({
+    trustProxy: true, // Honors X-Forwarded-Proto / X-Forwarded-For behind Traefik / Dokploy SSL
     logger:
       opts.config.NODE_ENV === 'test'
         ? false
@@ -38,9 +39,15 @@ export async function buildApp(opts: BuildAppOptions): Promise<FastifyInstance> 
           },
   });
 
+  const allowedOrigins = opts.config.CORS_ORIGIN
+    .split(',')
+    .map((o) => o.trim())
+    .filter(Boolean);
+
   await app.register(cors, {
-    origin: opts.config.CORS_ORIGIN === '*' ? true : opts.config.CORS_ORIGIN.split(','),
+    origin: allowedOrigins.includes('*') ? true : allowedOrigins,
     credentials: true,
+    methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
   });
 
   await app.register(multipart, {

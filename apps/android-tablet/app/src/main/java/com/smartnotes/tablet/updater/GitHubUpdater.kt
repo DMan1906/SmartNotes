@@ -1,7 +1,9 @@
 package com.smartnotes.tablet.updater
 
+import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageInstaller
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
@@ -15,6 +17,7 @@ import kotlinx.serialization.json.Json
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.util.concurrent.TimeUnit
 
@@ -47,23 +50,26 @@ data class UpdateCheckResult(
     val noReleasePublishedYet: Boolean = false,
 )
 
-enum class InstallLaunchResult {
-    LAUNCHED_INSTALLER,
-    NEEDS_UNKNOWN_SOURCES_PERMISSION,
-    DISABLED,
-    FILE_MISSING,
+sealed interface InstallLaunchResult {
+    data class SessionCommitted(val sessionId: Int) : InstallLaunchResult
+    data object FallbackIntentLaunched : InstallLaunchResult
+    data class NeedsUnknownSourcesPermission(val settingsIntent: Intent) : InstallLaunchResult
+    data class ValidationFailed(val title: String, val message: String, val isSignatureMismatch: Boolean = false) : InstallLaunchResult
+    data class SessionError(val message: String) : InstallLaunchResult
+    data object FileMissing : InstallLaunchResult
+    data object Disabled : InstallLaunchResult
 }
 
 /**
- * Self-update client using GitHub Releases (/repos/{owner}/{repo}/releases/latest).
- * Active ONLY in the `github` productFlavor (BuildConfig.ENABLE_GITHUB_UPDATER == true).
+ * Modern Android 14–16 / HyperOS Self-Update Client using GitHub Releases + [ApkValidator] + [PackageInstaller.Session].
+ * Active ONLY in the `github` productFlavor (`BuildConfig.ENABLE_GITHUB_UPDATER == true`).
  */
 class GitHubUpdater(
     private val context: Context,
     private val ownerRepo: String = BuildConfig.GITHUB_REPO,
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(60, TimeUnit.SECONDS)
+        .readTimeout(90, TimeUnit.SECONDS)
         .followRedirects(true)
         .followSslRedirects(true)
         .build(),
@@ -72,12 +78,21 @@ class GitHubUpdater(
 
     fun isEnabled(): Boolean = BuildConfig.ENABLE_GITHUB_UPDATER
 
+    fun canRequestPackageInstalls(): Boolean =
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.O || context.packageManager.canRequestPackageInstalls()
+
+    fun buildUnknownSourcesSettingsIntent(): Intent = Intent(
+        Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+        Uri.parse("package:${context.packageName}"),
+    )
+
     suspend fun checkForUpdate(): Result<UpdateCheckResult> = withContext(Dispatchers.IO) {
         runCatching {
             val currentClean = BuildConfig.VERSION_NAME.removePrefix("v").trim()
             val req = Request.Builder()
                 .url("https://api.github.com/repos/$ownerRepo/releases/latest")
                 .header("Accept", "application/vnd.github+json")
+                .header("Cache-Control", "no-cache")
                 .header("X-GitHub-Api-Version", "2022-11-28")
                 .header("User-Agent", "SmartNotes-Android/$currentClean")
                 .build()
@@ -123,7 +138,6 @@ class GitHubUpdater(
     ): Result<File> = withContext(Dispatchers.IO) {
         runCatching {
             val dir = File(context.cacheDir, "updates").apply { mkdirs() }
-            // Clean up any stale update files before downloading
             dir.listFiles()?.forEach { it.delete() }
             val tempFile = File(dir, "smartnotes-update.apk.tmp")
             val finalFile = File(dir, "smartnotes-update.apk")
@@ -141,7 +155,7 @@ class GitHubUpdater(
                 val respBody = resp.body ?: throw IllegalStateException("Fișier APK gol")
                 val totalBytes = respBody.contentLength()
                 var downloadedBytes = 0L
-                val buffer = ByteArray(16 * 1024)
+                val buffer = ByteArray(32 * 1024)
 
                 respBody.byteStream().use { input ->
                     FileOutputStream(tempFile).use { fos ->
@@ -158,10 +172,15 @@ class GitHubUpdater(
                 }
             }
 
-            if (!tempFile.exists() || tempFile.length() < 50_000L) {
-                tempFile.delete()
-                throw IllegalStateException("Fișierul APK descărcat este incomplet sau invalid.")
+            // Immediate binary integrity verification (anti-HTML/JSON & > 1 MB) before renaming
+            when (val check = ApkValidator.validateBinaryFormat(tempFile)) {
+                is BinaryCheckResult.Invalid -> {
+                    tempFile.delete()
+                    throw IllegalStateException("${check.reason}: ${check.detail}")
+                }
+                is BinaryCheckResult.ValidZip -> Unit
             }
+
             if (!tempFile.renameTo(finalFile)) {
                 tempFile.copyTo(finalFile, overwrite = true)
                 tempFile.delete()
@@ -171,21 +190,93 @@ class GitHubUpdater(
         }
     }
 
-    fun installApk(apkFile: File): InstallLaunchResult {
-        if (!isEnabled()) return InstallLaunchResult.DISABLED
-        if (!apkFile.exists() || apkFile.length() < 50_000L) return InstallLaunchResult.FILE_MISSING
+    /**
+     * Validates [apkFile] via [ApkValidator], verifies `REQUEST_INSTALL_PACKAGES` permission,
+     * and installs via modern `PackageInstaller.Session` API (with FileProvider fallback on session error).
+     */
+    suspend fun installApk(apkFile: File): InstallLaunchResult = withContext(Dispatchers.IO) {
+        if (!isEnabled()) return@withContext InstallLaunchResult.Disabled
+        if (!apkFile.exists()) return@withContext InstallLaunchResult.FileMissing
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
-            !context.packageManager.canRequestPackageInstalls()
-        ) {
-            val intent = Intent(
-                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                Uri.parse("package:${context.packageName}"),
-            ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            context.startActivity(intent)
-            return InstallLaunchResult.NEEDS_UNKNOWN_SOURCES_PERMISSION
+        // 1. Strict pre-install validation (ZIP magic + >1MB + packageName + versionCode + certificate match)
+        when (val validation = ApkValidator.validate(context, apkFile)) {
+            is ApkValidationResult.Invalid -> {
+                return@withContext InstallLaunchResult.ValidationFailed(
+                    title = validation.errorTitle,
+                    message = validation.errorMessage,
+                    isSignatureMismatch = validation.isSignatureMismatch,
+                )
+            }
+            is ApkValidationResult.Valid -> Unit
         }
 
+        // 2. REQUEST_INSTALL_PACKAGES permission gate (returns Intent for ActivityResultLauncher auto-resume!)
+        if (!canRequestPackageInstalls()) {
+            return@withContext InstallLaunchResult.NeedsUnknownSourcesPermission(
+                buildUnknownSourcesSettingsIntent(),
+            )
+        }
+
+        // 3. Modern PackageInstaller.Session installation (Android 14–16 / HyperOS reliable)
+        val sessionResult = runCatching { commitPackageInstallerSession(apkFile) }
+        sessionResult.fold(
+            onSuccess = { sessionId -> InstallLaunchResult.SessionCommitted(sessionId) },
+            onFailure = { sessionErr ->
+                // 4. Secondary fallback via FileProvider ACTION_VIEW if OEM session creation fails
+                val fallbackOk = runCatching { launchFileProviderFallback(apkFile) }.isSuccess
+                if (fallbackOk) {
+                    InstallLaunchResult.FallbackIntentLaunched
+                } else {
+                    InstallLaunchResult.SessionError(
+                        "Eroare PackageInstaller.Session: ${sessionErr.message ?: "necunoscută"}",
+                    )
+                }
+            },
+        )
+    }
+
+    private fun commitPackageInstallerSession(apkFile: File): Int {
+        val packageInstaller = context.packageManager.packageInstaller
+        val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
+            setAppPackageName(context.packageName)
+            setSize(apkFile.length())
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_REQUIRED)
+            }
+        }
+
+        val sessionId = packageInstaller.createSession(params)
+        var session: PackageInstaller.Session? = null
+        try {
+            session = packageInstaller.openSession(sessionId)
+            session.openWrite("package", 0L, apkFile.length()).use { out ->
+                FileInputStream(apkFile).use { input ->
+                    val buffer = ByteArray(64 * 1024)
+                    var read: Int
+                    while (input.read(buffer).also { read = it } != -1) {
+                        out.write(buffer, 0, read)
+                    }
+                }
+                session.fsync(out)
+            }
+
+            val callbackIntent = Intent(context, InstallResultReceiver::class.java).apply {
+                action = "com.smartnotes.tablet.ACTION_PACKAGE_INSTALL_RESULT"
+            }
+            val flags = PendingIntent.FLAG_UPDATE_CURRENT or
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0
+            val pendingIntent = PendingIntent.getBroadcast(context, sessionId, callbackIntent, flags)
+            session.commit(pendingIntent.intentSender)
+            return sessionId
+        } catch (t: Throwable) {
+            runCatching { session?.abandon() }
+            throw t
+        } finally {
+            runCatching { session?.close() }
+        }
+    }
+
+    fun launchFileProviderFallback(apkFile: File) {
         val uri = FileProvider.getUriForFile(
             context,
             "${context.packageName}.fileprovider",
@@ -197,12 +288,13 @@ class GitHubUpdater(
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         context.startActivity(installIntent)
-        return InstallLaunchResult.LAUNCHED_INSTALLER
     }
 
     companion object {
         fun selectBestApkAsset(assets: List<GitHubReleaseAsset>): GitHubReleaseAsset? {
-            val apks = assets.filter { it.name.endsWith(".apk", ignoreCase = true) }
+            val apks = assets.filter {
+                it.name.endsWith(".apk", ignoreCase = true) && !it.name.contains("unsigned", ignoreCase = true)
+            }
             if (apks.isEmpty()) return null
             return apks.firstOrNull { it.name.contains("github", ignoreCase = true) }
                 ?: apks.firstOrNull { !it.name.contains("play", ignoreCase = true) }

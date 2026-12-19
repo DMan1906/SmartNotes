@@ -5,6 +5,7 @@ import android.graphics.BitmapShader
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Shader
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.PI
 import kotlin.math.atan2
 import kotlin.math.cos
@@ -38,6 +39,100 @@ object BrushTextureAtlas {
     val wetPigmentStamp: Bitmap by lazy { generateWetPigmentStamp(128) }
     val bristleStamp: Bitmap by lazy { generateBristleStamp(128) }
     val stippleStamp: Bitmap by lazy { generateStippleStamp(128) }
+    val coldPressPaperBitmap: Bitmap by lazy { generatePaperGrainBitmap(128, seed = 404, fine = true) }
+    val canvasWeaveBitmap: Bitmap by lazy { generateCanvasWeaveBitmap(128) }
+
+    /**
+     * Thread-safe registry of pre-cached dual-brush & imported raster brush tips (`.gbr`, `.abr`, `.png`).
+     * Keyed by `brushId`. Populated once on load/import -> ZERO allocations inside `onDraw()`.
+     */
+    private val customTips = ConcurrentHashMap<String, Bitmap>()
+
+    fun registerCustomTip(brushId: String, tipBitmap: Bitmap) {
+        if (brushId.isNotBlank()) {
+            customTips[brushId] = tipBitmap
+        }
+    }
+
+    fun getCustomTip(brushId: String): Bitmap? =
+        if (brushId.isBlank()) null else customTips[brushId]
+
+    fun clearCustomTips() {
+        customTips.clear()
+    }
+
+    /**
+     * Multiplies a brush tip alpha mask with a paper/canvas grain texture ONCE at load/import time
+     * to produce a genuine dual-brush stamp ready for 120Hz zero-allocation rendering.
+     */
+    fun buildDualTextureStamp(
+        baseTip: Bitmap,
+        grainKind: String,
+        dualStrength: Float,
+    ): Bitmap {
+        val grainBmp = when (grainKind.lowercase()) {
+            "cold_press" -> coldPressPaperBitmap
+            "canvas" -> canvasWeaveBitmap
+            "charcoal" -> charcoalGrainBitmap
+            "graphite" -> graphiteGrainBitmap
+            else -> return baseTip
+        }
+        val strength = dualStrength.coerceIn(0f, 0.95f)
+        if (strength <= 0.02f) return baseTip
+
+        val w = baseTip.width.coerceIn(16, 256)
+        val h = baseTip.height.coerceIn(16, 256)
+        val scaledTip = if (baseTip.width == w && baseTip.height == h) {
+            baseTip
+        } else {
+            Bitmap.createScaledBitmap(baseTip, w, h, true)
+        }
+        val tipPixels = IntArray(w * h)
+        scaledTip.getPixels(tipPixels, 0, w, 0, 0, w, h)
+
+        val gw = grainBmp.width
+        val gh = grainBmp.height
+        val grainPixels = IntArray(gw * gh)
+        grainBmp.getPixels(grainPixels, 0, gw, 0, 0, gw, gh)
+
+        val outPixels = IntArray(w * h)
+        for (y in 0 until h) {
+            val gy = y % gh
+            val gRow = gy * gw
+            val tRow = y * w
+            for (x in 0 until w) {
+                val tipA = (tipPixels[tRow + x] ushr 24) and 0xFF
+                if (tipA == 0) {
+                    outPixels[tRow + x] = 0
+                } else {
+                    val grainA = ((grainPixels[gRow + (x % gw)] ushr 24) and 0xFF) / 255f
+                    val mod = (1f - strength) + strength * grainA
+                    val finalA = (tipA * mod).toInt().coerceIn(0, 255)
+                    outPixels[tRow + x] = (finalA shl 24) or 0x00FFFFFF
+                }
+            }
+        }
+        return Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply {
+            setPixels(outPixels, 0, w, 0, 0, w, h)
+        }
+    }
+
+    /**
+     * Converts a 1-bpp alpha pixel array (from `.gbr` or `.abr`) into a white-RGB ARGB_8888 stamp bitmap.
+     */
+    fun alphaMaskToWhiteStamp(width: Int, height: Int, alphaPixels: ByteArray): Bitmap {
+        val w = width.coerceAtLeast(1)
+        val h = height.coerceAtLeast(1)
+        val pixels = IntArray(w * h)
+        val limit = minOf(pixels.size, alphaPixels.size)
+        for (i in 0 until limit) {
+            val a = alphaPixels[i].toInt() and 0xFF
+            pixels[i] = (a shl 24) or 0x00FFFFFF
+        }
+        return Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply {
+            setPixels(pixels, 0, w, 0, 0, w, h)
+        }
+    }
 
     private fun generatePaperGrainBitmap(size: Int, seed: Int, fine: Boolean): Bitmap {
         val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
@@ -201,6 +296,23 @@ object BrushTextureAtlas {
             p.color = (a shl 24) or 0x00FFFFFF
             c.drawCircle(cx, cy, r, p)
         }
+        return bmp
+    }
+
+    private fun generateCanvasWeaveBitmap(size: Int): Bitmap {
+        val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        val pixels = IntArray(size * size)
+        val rng = Random(505)
+        for (y in 0 until size) {
+            val warp = 0.5f + 0.5f * sin(y * PI.toFloat() * 2f / 8f)
+            for (x in 0 until size) {
+                val weft = 0.5f + 0.5f * cos(x * PI.toFloat() * 2f / 8f)
+                val weave = (warp * 0.52f + weft * 0.48f) * 0.78f + rng.nextFloat() * 0.22f
+                val a = (weave.coerceIn(0.18f, 1f) * 255f).toInt()
+                pixels[y * size + x] = (a shl 24) or 0x00FFFFFF
+            }
+        }
+        bmp.setPixels(pixels, 0, size, 0, 0, size, size)
         return bmp
     }
 }

@@ -14,10 +14,14 @@ android {
         applicationId = "com.smartnotes.tablet"
         minSdk = 29 // Android 10+ (Xiaomi Pad 8 Pro runs HyperOS on Android 15+)
         targetSdk = 35
-        versionCode = (project.findProperty("versionCode") as String?)?.toIntOrNull() ?: 7
-        versionName = (project.findProperty("versionName") as String?) ?: "0.6.0"
+        versionCode = (project.findProperty("versionCode") as String?)?.toIntOrNull() ?: 601
+        versionName = (project.findProperty("versionName") as String?) ?: "0.6.1"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField("String", "GITHUB_REPO", "\"DMan1906/SmartNotes\"")
+        ndk {
+            // Guaranteed arm64-v8a (Xiaomi Pad 8 Pro + modern phones) plus universal fallback ABIs
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
+        }
     }
 
     val releaseKeystorePath = System.getenv("SMARTNOTES_KEYSTORE_PATH")
@@ -90,6 +94,7 @@ dependencies {
     val composeBom = platform("androidx.compose:compose-bom:2025.02.00")
     implementation(composeBom)
     implementation("androidx.core:core-ktx:1.15.0")
+    implementation("androidx.core:core-splashscreen:1.0.1")
     implementation("androidx.activity:activity-compose:1.10.1")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.7")

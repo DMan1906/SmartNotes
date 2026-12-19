@@ -92,11 +92,22 @@ export default function LiveMirrorPage() {
   return (
     <main className="flex min-h-screen flex-col bg-[#0D0E12] p-6">
       <header className="mb-4 flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-xl font-semibold text-white">Live Mirror & Laser Pointer (Desktop)</h1>
-          <p className="text-xs text-slate-400">
-            {connected ? 'Live Stream Activ (Fade-out Laser: 2s)' : 'Introduceți codul de pairing de pe tabletă'}
-          </p>
+        <div className="flex items-center gap-3">
+          <a href="/" className="shrink-0">
+            <img
+              src="/icon.svg"
+              alt="Smart Notes Logo"
+              width={36}
+              height={36}
+              className="h-9 w-9 rounded-xl border border-violet-500/30"
+            />
+          </a>
+          <div>
+            <h1 className="text-xl font-semibold text-white">Live Mirror & Laser Pointer (Desktop)</h1>
+            <p className="text-xs text-slate-400">
+              {connected ? 'Live Stream Activ (Fade-out Laser: 2s)' : 'Introduceți codul de pairing de pe tabletă'}
+            </p>
+          </div>
         </div>
         {!connected && (
           <div className="flex items-center gap-2">

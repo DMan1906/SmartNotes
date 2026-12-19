@@ -1,5 +1,6 @@
 package com.smartnotes.tablet.ui.components
 
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -14,6 +15,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -42,12 +44,15 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
+import com.smartnotes.engine.profile.FormFactorOverride
 import com.smartnotes.engine.stylus.FingerInputMode
 import com.smartnotes.engine.stylus.FocusPenSettings
 import com.smartnotes.engine.stylus.HyperOsDiagnosticSnapshot
@@ -58,6 +63,7 @@ import com.smartnotes.tablet.ink.FocusPenGestureManager
 import com.smartnotes.tablet.ink.FocusPenGestureSlot
 import com.smartnotes.tablet.ink.FocusPenMappedAction
 import com.smartnotes.tablet.ink.HardwareStylusBus
+import com.smartnotes.tablet.sync.CloudAccountUiState
 import com.smartnotes.tablet.ui.AppUpdateUiState
 import com.smartnotes.tablet.ui.theme.ElectricViolet
 
@@ -71,6 +77,8 @@ fun WorkspaceSettingsDialog(
     scribbleToEraseEnabled: Boolean,
     showPerfHud: Boolean,
     syncBackendUrl: String,
+    cloudAccount: CloudAccountUiState = CloudAccountUiState(),
+    formFactorOverride: FormFactorOverride = FormFactorOverride.AUTO,
     gestureManager: FocusPenGestureManager,
     appUpdateState: AppUpdateUiState,
     onCheckForUpdate: () -> Unit,
@@ -80,6 +88,12 @@ fun WorkspaceSettingsDialog(
     onToggleScribbleToErase: (Boolean) -> Unit,
     onTogglePerfHud: (Boolean) -> Unit,
     onUpdateSyncUrl: (String) -> Unit,
+    onTestCloudConnection: () -> Unit = {},
+    onLoginCloudAccount: (String, String) -> Unit = { _, _ -> },
+    onRegisterCloudAccount: (String, String, String) -> Unit = { _, _, _ -> },
+    onLogoutCloudAccount: () -> Unit = {},
+    onForceCloudSyncNow: () -> Unit = {},
+    onSelectFormFactorOverride: (FormFactorOverride) -> Unit = {},
     onToggleDarkMode: () -> Unit,
     onTextInputFocusChanged: (Boolean) -> Unit = {},
     onDismiss: () -> Unit,
@@ -108,12 +122,43 @@ fun WorkspaceSettingsDialog(
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Text(
-                    text = "${stringResource(R.string.nav_settings)} — Xiaomi Pad 8 Pro",
-                    color = Color.White,
-                    fontSize = 18.sp,
-                    fontWeight = FontWeight.SemiBold,
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Image(
+                        painter = painterResource(id = R.drawable.ic_brand_logo),
+                        contentDescription = "Smart Notes Logo",
+                        modifier = Modifier
+                            .size(32.dp)
+                            .clip(RoundedCornerShape(8.dp)),
+                    )
+                    Column {
+                        Text(
+                            text = "${stringResource(R.string.nav_settings)} — Smart Notes",
+                            color = Color.White,
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            text = "v${BuildConfig.VERSION_NAME} (code ${BuildConfig.VERSION_CODE}) • Xiaomi Pad 8 Pro / Phone",
+                            color = Color(0xFF94A3B8),
+                            fontSize = 11.sp,
+                        )
+                    }
+                }
+
+                // Adaptive Device Form Factor Override (Phone vs Tablet testing)
+                Text("Mod Interfață (Telefon vs. Tabletă)", color = Color(0xFF94A3B8), fontSize = 12.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    FormFactorOverride.entries.forEach { mode ->
+                        FilterChip(
+                            selected = formFactorOverride == mode,
+                            onClick = { onSelectFormFactorOverride(mode) },
+                            label = { Text(mode.labelRo, fontSize = 11.sp) },
+                        )
+                    }
+                }
 
                 Text(stringResource(R.string.finger_mode_title), color = Color(0xFF94A3B8), fontSize = 12.sp)
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -428,15 +473,153 @@ fun WorkspaceSettingsDialog(
                     Switch(checked = isDarkMode, onCheckedChange = { onToggleDarkMode() })
                 }
 
-                OutlinedTextField(
-                    value = syncBackendUrl,
-                    onValueChange = onUpdateSyncUrl,
+                // =========================================================================
+                // CLOUD & SYNC (DOKPLOY HTTPS/WSS + CONT UNIC MULTI-DEVICE)
+                // =========================================================================
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .onFocusChanged { onTextInputFocusChanged(it.isFocused) },
-                    singleLine = true,
-                    label = { Text("Sync & AI Server URL", fontSize = 11.sp) },
-                )
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Color(0xFF0D0E12))
+                        .border(1.dp, Color(0xFF38BDF8).copy(alpha = 0.35f), RoundedCornerShape(12.dp))
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    var emailInput by remember { mutableStateOf(cloudAccount.user?.email ?: "") }
+                    var passInput by remember { mutableStateOf("") }
+                    var nameInput by remember { mutableStateOf("") }
+                    var registerMode by remember { mutableStateOf(false) }
+
+                    Text(
+                        text = "Cloud & Sync (Dokploy HTTPS / WSS)",
+                        color = Color(0xFF38BDF8),
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    OutlinedTextField(
+                        value = syncBackendUrl,
+                        onValueChange = onUpdateSyncUrl,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .onFocusChanged { onTextInputFocusChanged(it.isFocused) },
+                        singleLine = true,
+                        label = { Text("Server URL (ex: https://api.domeniul-tau.ro)", fontSize = 11.sp) },
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        OutlinedButton(
+                            onClick = onTestCloudConnection,
+                            enabled = !cloudAccount.isTestingConnection,
+                        ) {
+                            Text(
+                                if (cloudAccount.isTestingConnection) "Se testează..." else "Testează conexiunea",
+                                fontSize = 11.sp,
+                                color = Color.White,
+                            )
+                        }
+                        if (cloudAccount.isLoggedIn) {
+                            Button(
+                                onClick = onForceCloudSyncNow,
+                                enabled = !cloudAccount.isBusy,
+                                colors = ButtonDefaults.buttonColors(containerColor = ElectricViolet),
+                            ) {
+                                Text("Forțează Sync acum", fontSize = 11.sp)
+                            }
+                        }
+                    }
+                    Text(
+                        text = cloudAccount.connectionStatus,
+                        color = when (cloudAccount.connectionHealthy) {
+                            true -> Color(0xFF34D399)
+                            false -> Color(0xFFF87171)
+                            null -> Color(0xFF94A3B8)
+                        },
+                        fontSize = 11.sp,
+                    )
+
+                    if (cloudAccount.isLoggedIn && cloudAccount.user != null) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    "Cont conectat: ${cloudAccount.user.displayName.ifBlank { cloudAccount.user.email }}",
+                                    color = Color.White,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                Text(cloudAccount.syncStatusText, color = Color(0xFF94A3B8), fontSize = 10.sp)
+                            }
+                            TextButton(onClick = onLogoutCloudAccount) {
+                                Text("Deconectare", color = Color(0xFFF87171), fontSize = 11.sp)
+                            }
+                        }
+                    } else {
+                        if (registerMode) {
+                            OutlinedTextField(
+                                value = nameInput,
+                                onValueChange = { nameInput = it },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .onFocusChanged { onTextInputFocusChanged(it.isFocused) },
+                                singleLine = true,
+                                label = { Text("Nume afișat", fontSize = 11.sp) },
+                            )
+                        }
+                        OutlinedTextField(
+                            value = emailInput,
+                            onValueChange = { emailInput = it },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .onFocusChanged { onTextInputFocusChanged(it.isFocused) },
+                            singleLine = true,
+                            label = { Text("Email cont unic (Telefon + Tabletă + Web)", fontSize = 11.sp) },
+                        )
+                        OutlinedTextField(
+                            value = passInput,
+                            onValueChange = { passInput = it },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .onFocusChanged { onTextInputFocusChanged(it.isFocused) },
+                            singleLine = true,
+                            visualTransformation = PasswordVisualTransformation(),
+                            label = { Text("Parolă", fontSize = 11.sp) },
+                        )
+                        cloudAccount.authError?.let { err ->
+                            Text(err, color = Color(0xFFF87171), fontSize = 11.sp)
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(
+                                onClick = {
+                                    if (registerMode) {
+                                        onRegisterCloudAccount(emailInput, passInput, nameInput)
+                                    } else {
+                                        onLoginCloudAccount(emailInput, passInput)
+                                    }
+                                },
+                                enabled = !cloudAccount.isBusy && emailInput.isNotBlank() && passInput.length >= 6,
+                                colors = ButtonDefaults.buttonColors(containerColor = ElectricViolet),
+                            ) {
+                                Text(
+                                    if (registerMode) "Creează cont" else "Autentifică-te",
+                                    fontSize = 11.sp,
+                                )
+                            }
+                            TextButton(onClick = { registerMode = !registerMode }) {
+                                Text(
+                                    if (registerMode) "Ai deja cont? Login" else "Cont nou",
+                                    color = Color(0xFF94A3B8),
+                                    fontSize = 11.sp,
+                                )
+                            }
+                        }
+                    }
+                }
 
                 // GitHub Releases Auto-Updater (compiled active ONLY in `github` flavor -> DMan1906/SmartNotes)
                 if (appUpdateState.enabled) {

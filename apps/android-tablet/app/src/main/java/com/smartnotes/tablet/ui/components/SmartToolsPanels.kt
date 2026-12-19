@@ -1,6 +1,7 @@
 package com.smartnotes.tablet.ui.components
 
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -14,6 +15,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -40,6 +42,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
@@ -808,10 +811,13 @@ fun AppUpdateDialog(
     onInstallOrDownload: () -> Unit,
     onDismiss: () -> Unit,
 ) {
-    val update = updateState.availableUpdate ?: return
-    val sizeMb = if (update.apkSizeBytes > 0L) " (${"%.1f".format(update.apkSizeBytes / (1024f * 1024f))} MB)" else ""
+    val update = updateState.availableUpdate
+    if (update == null && updateState.installErrorTitle == null) return
+    val sizeMb = if ((update?.apkSizeBytes ?: 0L) > 0L) {
+        " (${"%.1f".format((update?.apkSizeBytes ?: 0L) / (1024f * 1024f))} MB)"
+    } else ""
 
-    Dialog(onDismissRequest = { if (!updateState.isDownloading) onDismiss() }) {
+    Dialog(onDismissRequest = { if (!updateState.isDownloading && !updateState.isInstalling) onDismiss() }) {
         Surface(
             modifier = Modifier
                 .fillMaxWidth()
@@ -826,20 +832,38 @@ fun AppUpdateDialog(
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Text(
-                    text = "Actualizare Smart Notes v${update.latestVersion}",
-                    color = Color.White,
-                    fontSize = 17.sp,
-                    fontWeight = FontWeight.Bold,
-                )
-                Text(
-                    text = "Versiune instalată: v${update.currentVersion} → Nouă: v${update.latestVersion}$sizeMb",
-                    color = Color(0xFF34D399),
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium,
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Image(
+                        painter = painterResource(id = com.smartnotes.tablet.R.drawable.ic_brand_logo),
+                        contentDescription = "Smart Notes Logo",
+                        modifier = Modifier
+                            .size(34.dp)
+                            .clip(RoundedCornerShape(9.dp)),
+                    )
+                    Text(
+                        text = if (update != null) {
+                            "Actualizare Smart Notes v${update.latestVersion}"
+                        } else {
+                            updateState.installErrorTitle ?: "Actualizare Smart Notes"
+                        },
+                        color = Color.White,
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+                if (update != null) {
+                    Text(
+                        text = "Versiune instalată: v${update.currentVersion} → Nouă: v${update.latestVersion}$sizeMb",
+                        color = Color(0xFF34D399),
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
 
-                if (update.changelog.isNotBlank()) {
+                if (update != null && update.changelog.isNotBlank()) {
                     Text(
                         text = update.changelog,
                         color = Color(0xFFCBD5E1),
@@ -850,6 +874,30 @@ fun AppUpdateDialog(
                             .background(Color(0xFF0D0E12))
                             .padding(10.dp),
                     )
+                }
+
+                if (updateState.installErrorTitle != null && updateState.installErrorDetail != null) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color(0x33EF4444))
+                            .border(1.dp, Color(0xFFEF4444), RoundedCornerShape(12.dp))
+                            .padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(
+                            text = "⚠ ${updateState.installErrorTitle}",
+                            color = Color(0xFFFCA5A5),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        Text(
+                            text = updateState.installErrorDetail,
+                            color = Color(0xFFFEE2E2),
+                            fontSize = 11.sp,
+                        )
+                    }
                 }
 
                 Text(
@@ -864,6 +912,11 @@ fun AppUpdateDialog(
                         modifier = Modifier.fillMaxWidth(),
                         color = ElectricViolet,
                     )
+                } else if (updateState.isInstalling) {
+                    LinearProgressIndicator(
+                        modifier = Modifier.fillMaxWidth(),
+                        color = Color(0xFF34D399),
+                    )
                 }
 
                 Row(
@@ -873,21 +926,24 @@ fun AppUpdateDialog(
                 ) {
                     TextButton(
                         onClick = onDismiss,
-                        enabled = !updateState.isDownloading,
-                    ) { Text("Mai târziu") }
-                    Button(
-                        onClick = onInstallOrDownload,
-                        enabled = !updateState.isDownloading,
-                        colors = ButtonDefaults.buttonColors(containerColor = ElectricViolet),
-                    ) {
-                        Text(
-                            text = when {
-                                updateState.isDownloading -> "Se descarcă..."
-                                updateState.downloadedApkPath != null -> "Instalează APK"
-                                else -> "Actualizează acum"
-                            },
-                            fontSize = 12.sp,
-                        )
+                        enabled = !updateState.isDownloading && !updateState.isInstalling,
+                    ) { Text("Închide") }
+                    if (update != null || updateState.downloadedApkPath != null) {
+                        Button(
+                            onClick = onInstallOrDownload,
+                            enabled = !updateState.isDownloading && !updateState.isInstalling,
+                            colors = ButtonDefaults.buttonColors(containerColor = ElectricViolet),
+                        ) {
+                            Text(
+                                text = when {
+                                    updateState.isDownloading -> "Se descarcă..."
+                                    updateState.isInstalling -> "Se instalează..."
+                                    updateState.downloadedApkPath != null -> "Instalează APK"
+                                    else -> "Actualizează acum"
+                                },
+                                fontSize = 12.sp,
+                            )
+                        }
                     }
                 }
             }

@@ -47,6 +47,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import com.smartnotes.engine.brush.ArtBrushCategory
+import com.smartnotes.engine.brush.ArtBrushPreset
 import com.smartnotes.engine.brush.BrushCategory
 import com.smartnotes.engine.brush.ProBrushEngine
 import com.smartnotes.engine.brush.ToolConfig
@@ -80,16 +82,23 @@ fun BrushLibraryStudioDrawer(
     activeConfig: ToolConfig,
     activePressureCurve: PressureCurve,
     replacingSlotIndex: Int?,
+    artBrushPresets: List<ArtBrushPreset> = emptyList(),
+    activeArtBrushId: String? = null,
+    brushImportStatus: String? = null,
     onSelectBrushFromLibrary: (BrushTool) -> Unit,
+    onSelectArtBrushPreset: (ArtBrushPreset) -> Unit = {},
+    onLaunchBrushImportPicker: () -> Unit = {},
     onUpdateConfig: (ToolConfig) -> Unit,
     onUpdatePressureCurve: (PressureCurve) -> Unit,
     onSaveFavoritePreset: (String) -> Unit,
     onClose: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    var showStudio by remember(initialStudioTab) { mutableStateOf(initialStudioTab) }
+    // 0 = Built-in 36 Studio Brushes, 1 = Open-Source CC0 Art Packs + Imported, 2 = Brush Studio
+    var activeTab by remember(initialStudioTab) { mutableStateOf(if (initialStudioTab) 2 else 0) }
     var search by remember { mutableStateOf("") }
     var selectedCategory by remember { mutableStateOf<BrushCategory?>(null) }
+    var selectedArtCategory by remember { mutableStateOf<ArtBrushCategory?>(null) }
     var presetName by remember { mutableStateOf("") }
 
     val filteredBrushes = remember(search, selectedCategory, mode) {
@@ -104,9 +113,20 @@ fun BrushLibraryStudioDrawer(
         }
     }
 
+    val filteredArtBrushes = remember(search, selectedArtCategory, artBrushPresets) {
+        val q = search.trim().lowercase()
+        artBrushPresets.filter { preset ->
+            val catOk = selectedArtCategory == null || preset.category == selectedArtCategory
+            val qOk = q.isEmpty() || preset.name.lowercase().contains(q) ||
+                preset.packName.lowercase().contains(q) ||
+                preset.author.lowercase().contains(q)
+            catOk && qOk
+        }
+    }
+
     Surface(
         modifier = modifier
-            .width(370.dp)
+            .width(390.dp)
             .border(1.dp, XiaomiDockBorder, RoundedCornerShape(20.dp)),
         shape = RoundedCornerShape(20.dp),
         color = Color(0xF5161820),
@@ -118,27 +138,37 @@ fun BrushLibraryStudioDrawer(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    modifier = Modifier.weight(1f).horizontalScroll(rememberScrollState()),
+                ) {
                     FilterChip(
-                        selected = !showStudio,
-                        onClick = { showStudio = false },
+                        selected = activeTab == 0,
+                        onClick = { activeTab = 0 },
                         label = {
                             Text(
-                                if (replacingSlotIndex != null) "📚 Slot #${replacingSlotIndex + 1} (36)" else "📚 Bibliotecă (36)",
-                                fontSize = 11.sp,
+                                if (replacingSlotIndex != null) "📚 Slot #${replacingSlotIndex + 1}" else "📚 Core (36)",
+                                fontSize = 10.sp,
                             )
                         },
                     )
+                    if (mode != DocumentMode.NOTEBOOK) {
+                        FilterChip(
+                            selected = activeTab == 1,
+                            onClick = { activeTab = 1 },
+                            label = { Text("🎨 Art CC0 (${artBrushPresets.size})", fontSize = 10.sp) },
+                        )
+                    }
                     FilterChip(
-                        selected = showStudio,
-                        onClick = { showStudio = true },
-                        label = { Text("⚙ Brush Studio", fontSize = 11.sp) },
+                        selected = activeTab == 2,
+                        onClick = { activeTab = 2 },
+                        label = { Text("⚙ Studio", fontSize = 10.sp) },
                     )
                 }
                 TextButton(onClick = onClose) { Text("×", color = Color(0xFF94A3B8), fontSize = 16.sp) }
             }
 
-            if (!showStudio) {
+            if (activeTab == 0) {
                 OutlinedTextField(
                     value = search,
                     onValueChange = { search = it },
@@ -172,7 +202,7 @@ fun BrushLibraryStudioDrawer(
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     items(filteredBrushes, key = { it.id }) { def ->
-                        val selected = activeConfig.tool == def.tool
+                        val selected = activeConfig.tool == def.tool && activeArtBrushId == null
                         val itemPreviewCfg = remember(def.id) { ProBrushEngine.defaultToolConfig(def.tool) }
                         Column(
                             modifier = Modifier
@@ -212,6 +242,130 @@ fun BrushLibraryStudioDrawer(
                                     factory = { ctx -> LiveBrushPreviewView(ctx).apply { previewConfig = itemPreviewCfg } },
                                     update = { view -> view.previewConfig = itemPreviewCfg },
                                 )
+                            }
+                        }
+                    }
+                }
+            } else if (activeTab == 1) {
+                // REAL OPEN-SOURCE ART BRUSH PACKS (MyPaint CC0 + Krita/David Revoy CC0 + Importer .myb/.gbr/.abr/.zip)
+                Button(
+                    onClick = onLaunchBrushImportPicker,
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = ButtonDefaults.buttonColors(containerColor = ElectricViolet),
+                ) {
+                    Text("+ Importă Brush / Pack (.myb, .gbr, .abr, .zip)", fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                }
+
+                brushImportStatus?.let { status ->
+                    Text(
+                        text = status,
+                        color = if (status.startsWith("Eroare")) Color(0xFFF87171) else Color(0xFF34D399),
+                        fontSize = 10.sp,
+                    )
+                }
+
+                OutlinedTextField(
+                    value = search,
+                    onValueChange = { search = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                    placeholder = { Text("Caută MyPaint / Krita / Importate...", fontSize = 12.sp) },
+                )
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    FilterChip(
+                        selected = selectedArtCategory == null,
+                        onClick = { selectedArtCategory = null },
+                        label = { Text("Toate (${artBrushPresets.size})", fontSize = 10.sp) },
+                    )
+                    val importedCount = artBrushPresets.count { it.isImported }
+                    FilterChip(
+                        selected = selectedArtCategory == ArtBrushCategory.IMPORTED,
+                        onClick = { selectedArtCategory = ArtBrushCategory.IMPORTED },
+                        label = { Text("Importate ($importedCount)", fontSize = 10.sp) },
+                    )
+                    ArtBrushCategory.entries.filter { it != ArtBrushCategory.IMPORTED }.forEach { cat ->
+                        FilterChip(
+                            selected = selectedArtCategory == cat,
+                            onClick = { selectedArtCategory = cat },
+                            label = { Text(cat.titleRo, fontSize = 10.sp) },
+                        )
+                    }
+                }
+
+                LazyColumn(
+                    modifier = Modifier.height(300.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    if (filteredArtBrushes.isEmpty()) {
+                        item {
+                            Text(
+                                text = if (selectedArtCategory == ArtBrushCategory.IMPORTED) {
+                                    "Nu ai importat încă niciun brush. Apasă '+ Importă Brush / Pack' pentru .myb, .gbr, .abr sau .zip."
+                                } else {
+                                    "Niciun brush găsit pentru filtrul curent."
+                                },
+                                color = Color(0xFF94A3B8),
+                                fontSize = 11.sp,
+                                modifier = Modifier.padding(12.dp),
+                            )
+                        }
+                    } else {
+                        items(filteredArtBrushes, key = { it.id }) { preset ->
+                            val selected = activeArtBrushId == preset.id
+                            val itemPreviewCfg = remember(preset.id) { preset.toToolConfig("#F8FAFCFF") }
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(if (selected) ElectricViolet.copy(alpha = 0.24f) else Color(0xFF1D202A))
+                                    .border(1.dp, if (selected) ElectricViolet else Color.White.copy(alpha = 0.06f), RoundedCornerShape(12.dp))
+                                    .clickable { onSelectArtBrushPreset(preset) }
+                                    .padding(horizontal = 10.dp, vertical = 7.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = preset.name,
+                                            color = Color.White,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                        Text(
+                                            text = "${preset.packName} • ${preset.grainKind}",
+                                            color = Color(0xFF94A3B8),
+                                            fontSize = 9.sp,
+                                        )
+                                    }
+                                    Text(
+                                        text = if (preset.isImported) "IMPORTAT" else preset.license,
+                                        color = if (preset.isImported) Color(0xFF34D399) else Color(0xFF38BDF8),
+                                        fontSize = 9.sp,
+                                        fontWeight = FontWeight.Bold,
+                                    )
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(34.dp)
+                                        .clip(RoundedCornerShape(8.dp)),
+                                ) {
+                                    AndroidView(
+                                        modifier = Modifier.matchParentSize(),
+                                        factory = { ctx -> LiveBrushPreviewView(ctx).apply { previewConfig = itemPreviewCfg } },
+                                        update = { view -> view.previewConfig = itemPreviewCfg },
+                                    )
+                                }
                             }
                         }
                     }

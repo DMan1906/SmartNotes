@@ -7,6 +7,7 @@ import android.view.KeyEvent
 import android.view.MotionEvent
 import android.widget.EditText
 import androidx.core.content.FileProvider
+import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.launch
 import androidx.activity.ComponentActivity
@@ -36,6 +37,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -57,6 +59,8 @@ import com.smartnotes.engine.brush.ProBrushEngine
 import com.smartnotes.engine.model.BrushTool
 import com.smartnotes.engine.model.DocumentMode
 import com.smartnotes.engine.model.ShapeType
+import com.smartnotes.engine.profile.DeviceFormFactor
+import com.smartnotes.engine.profile.DeviceFormFactorResolver
 import com.smartnotes.engine.profile.WorkspaceCapability
 import com.smartnotes.engine.stylus.FingerInputMode
 import com.smartnotes.tablet.ink.FocusPenGestureManager
@@ -95,6 +99,7 @@ import com.smartnotes.tablet.ui.components.XiaomiCanvasPillDock
 import com.smartnotes.tablet.ui.components.XiaomiToolSettingsPopover
 import com.smartnotes.tablet.ui.library.CreateDocumentDialog
 import com.smartnotes.tablet.ui.library.LibraryScreen
+import com.smartnotes.tablet.ui.phone.PhoneWorkspaceRoot
 import com.smartnotes.tablet.ui.theme.ElectricViolet
 import com.smartnotes.tablet.ui.theme.GlassSurfaceDark
 import com.smartnotes.tablet.ui.theme.SmartNotesTheme
@@ -229,6 +234,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        installSplashScreen()
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         HardwareStylusBus.startMonitoringInputDevices(this)
@@ -240,6 +246,18 @@ class MainActivity : ComponentActivity() {
                 val controller = WindowInsetsControllerCompat(window, window.decorView)
                 controller.isAppearanceLightStatusBars = !state.isDarkMode
                 controller.isAppearanceLightNavigationBars = !state.isDarkMode
+            }
+            val unknownSourcesLauncher = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.StartActivityForResult(),
+            ) {
+                viewModel.resumePendingApkInstallAfterPermission()
+            }
+            LaunchedEffect(state.appUpdate.pendingPermissionIntent) {
+                val intent = state.appUpdate.pendingPermissionIntent
+                if (intent != null) {
+                    viewModel.consumePendingUnknownSourcesIntent()
+                    unknownSourcesLauncher.launch(intent)
+                }
             }
             val importLauncher = rememberLauncherForActivityResult(
                 contract = ActivityResultContracts.OpenDocument(),
@@ -257,44 +275,69 @@ class MainActivity : ComponentActivity() {
                 )
             }
 
-            SmartNotesTheme(darkTheme = state.isDarkMode) {
-                when (state.currentScreen) {
-                    AppScreen.LIBRARY -> LibraryScreen(
-                        activeDocuments = state.activeDocuments,
-                        trashedDocuments = state.trashedDocuments,
-                        folders = state.folders,
-                        selectedSection = state.selectedSection,
-                        selectedFolderId = state.selectedFolderId,
-                        searchQuery = state.searchQuery,
-                        sortOrder = state.sortOrder,
-                        isGridView = state.isGridView,
-                        isDarkMode = state.isDarkMode,
-                        onSelectSection = viewModel::selectLibrarySection,
-                        onSearchChange = viewModel::setSearchQuery,
-                        onSortChange = viewModel::setSortOrder,
-                        onToggleGridView = viewModel::toggleGridView,
-                        onOpenDocument = viewModel::openDocument,
-                        onCreateDocument = viewModel::createAndOpenDocument,
-                        onCreateFolder = viewModel::createFolder,
-                        onLaunchImportPicker = launchImport,
-                        onRenameDocument = viewModel::renameDocument,
-                        onToggleFavorite = viewModel::toggleFavorite,
-                        onDuplicateDocument = viewModel::duplicateDocument,
-                        onMoveToFolder = viewModel::moveDocumentToFolder,
-                        onUpdateTags = viewModel::updateDocumentTags,
-                        onMoveToTrash = viewModel::moveToTrash,
-                        onRestoreFromTrash = viewModel::restoreFromTrash,
-                        onDeleteForever = viewModel::deleteDocumentPermanently,
-                        onEmptyTrash = viewModel::emptyTrash,
-                        onOpenSettings = viewModel::toggleSettingsDialog,
-                        onTextInputFocusChanged = viewModel::setTextInputFocused,
-                    )
+            val brushImportLauncher = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.OpenDocument(),
+            ) { uri ->
+                if (uri != null) viewModel.importBrushPackFromUri(uri)
+            }
+            val launchBrushImport: () -> Unit = {
+                brushImportLauncher.launch(arrayOf("*/*"))
+            }
 
-                    AppScreen.EDITOR -> SmartNotesEditorScreen(
+            val config = LocalConfiguration.current
+            val resolvedFormFactor = DeviceFormFactorResolver.resolve(
+                smallestScreenWidthDp = config.smallestScreenWidthDp,
+                windowWidthDp = config.screenWidthDp,
+                override = state.formFactorOverride,
+            )
+
+            SmartNotesTheme(darkTheme = state.isDarkMode) {
+                if (resolvedFormFactor == DeviceFormFactor.PHONE) {
+                    PhoneWorkspaceRoot(
+                        state = state,
                         viewModel = viewModel,
                         onLaunchImportPicker = launchImport,
-                        onExportShareDocument = ::shareExportedDocumentPng,
                     )
+                } else {
+                    when (state.currentScreen) {
+                        AppScreen.LIBRARY -> LibraryScreen(
+                            activeDocuments = state.activeDocuments,
+                            trashedDocuments = state.trashedDocuments,
+                            folders = state.folders,
+                            selectedSection = state.selectedSection,
+                            selectedFolderId = state.selectedFolderId,
+                            searchQuery = state.searchQuery,
+                            sortOrder = state.sortOrder,
+                            isGridView = state.isGridView,
+                            isDarkMode = state.isDarkMode,
+                            onSelectSection = viewModel::selectLibrarySection,
+                            onSearchChange = viewModel::setSearchQuery,
+                            onSortChange = viewModel::setSortOrder,
+                            onToggleGridView = viewModel::toggleGridView,
+                            onOpenDocument = viewModel::openDocument,
+                            onCreateDocument = viewModel::createAndOpenDocument,
+                            onCreateFolder = viewModel::createFolder,
+                            onLaunchImportPicker = launchImport,
+                            onRenameDocument = viewModel::renameDocument,
+                            onToggleFavorite = viewModel::toggleFavorite,
+                            onDuplicateDocument = viewModel::duplicateDocument,
+                            onMoveToFolder = viewModel::moveDocumentToFolder,
+                            onUpdateTags = viewModel::updateDocumentTags,
+                            onMoveToTrash = viewModel::moveToTrash,
+                            onRestoreFromTrash = viewModel::restoreFromTrash,
+                            onDeleteForever = viewModel::deleteDocumentPermanently,
+                            onEmptyTrash = viewModel::emptyTrash,
+                            onOpenSettings = viewModel::toggleSettingsDialog,
+                            onTextInputFocusChanged = viewModel::setTextInputFocused,
+                        )
+
+                        AppScreen.EDITOR -> SmartNotesEditorScreen(
+                            viewModel = viewModel,
+                            onLaunchImportPicker = launchImport,
+                            onLaunchBrushImportPicker = launchBrushImport,
+                            onExportShareDocument = ::shareExportedDocumentPng,
+                        )
+                    }
                 }
 
                 if (state.showSettingsDialog) {
@@ -306,6 +349,8 @@ class MainActivity : ComponentActivity() {
                         scribbleToEraseEnabled = state.scribbleToEraseEnabled,
                         showPerfHud = state.showPerfHud,
                         syncBackendUrl = state.syncBackendUrl,
+                        cloudAccount = state.cloudAccount,
+                        formFactorOverride = state.formFactorOverride,
                         gestureManager = viewModel.focusPenGestureManager,
                         appUpdateState = state.appUpdate,
                         onCheckForUpdate = { viewModel.checkForAppUpdate(silentIfUpToDate = false) },
@@ -315,13 +360,21 @@ class MainActivity : ComponentActivity() {
                         onToggleScribbleToErase = viewModel::setScribbleToEraseEnabled,
                         onTogglePerfHud = viewModel::setShowPerfHud,
                         onUpdateSyncUrl = viewModel::setSyncBackendUrl,
+                        onTestCloudConnection = viewModel::testCloudConnection,
+                        onLoginCloudAccount = viewModel::loginCloudAccount,
+                        onRegisterCloudAccount = viewModel::registerCloudAccount,
+                        onLogoutCloudAccount = viewModel::logoutCloudAccount,
+                        onForceCloudSyncNow = viewModel::forceCloudSyncNow,
+                        onSelectFormFactorOverride = viewModel::setFormFactorOverride,
                         onToggleDarkMode = viewModel::toggleDarkMode,
                         onTextInputFocusChanged = viewModel::setTextInputFocused,
                         onDismiss = viewModel::toggleSettingsDialog,
                     )
                 }
 
-                if (state.appUpdate.showUpdateDialog && state.appUpdate.availableUpdate != null) {
+                if (state.appUpdate.showUpdateDialog &&
+                    (state.appUpdate.availableUpdate != null || state.appUpdate.installErrorTitle != null)
+                ) {
                     AppUpdateDialog(
                         updateState = state.appUpdate,
                         onInstallOrDownload = viewModel::downloadAndInstallAppUpdate,
@@ -337,6 +390,7 @@ class MainActivity : ComponentActivity() {
 private fun SmartNotesEditorScreen(
     viewModel: WorkspaceViewModel,
     onLaunchImportPicker: () -> Unit,
+    onLaunchBrushImportPicker: () -> Unit,
     onExportShareDocument: () -> Unit,
 ) {
     val state by viewModel.uiState.collectAsState()
@@ -706,7 +760,12 @@ private fun SmartNotesEditorScreen(
                     activeConfig = activeConfig,
                     activePressureCurve = state.penSettings.pressureCurve,
                     replacingSlotIndex = state.replacingDockSlotIndex,
+                    artBrushPresets = state.artBrushPresets,
+                    activeArtBrushId = state.activeArtBrushId,
+                    brushImportStatus = state.brushImportStatus,
                     onSelectBrushFromLibrary = viewModel::selectBrushFromLibrary,
+                    onSelectArtBrushPreset = viewModel::selectArtBrushPreset,
+                    onLaunchBrushImportPicker = onLaunchBrushImportPicker,
                     onUpdateConfig = viewModel::updateActiveToolConfig,
                     onUpdatePressureCurve = viewModel::setBrushPressureCurve,
                     onSaveFavoritePreset = viewModel::saveFavoriteBrushPreset,

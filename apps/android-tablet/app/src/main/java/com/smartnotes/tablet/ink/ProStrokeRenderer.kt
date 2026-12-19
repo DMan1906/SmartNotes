@@ -251,6 +251,24 @@ class ProStrokeRenderer {
             return 1
         }
 
+        // 1B. Dispatch to Dual-Brush / Custom Raster Tip engine when brushId matches a pre-cached ArtBrushLibrary tip
+        val customArtTip = BrushTextureAtlas.getCustomTip(params.brushId)
+        if (customArtTip != null && shapeType == ShapeType.FREEHAND) {
+            return drawCustomArtTipStamp(
+                canvas = canvas,
+                strokeId = strokeId,
+                points = points,
+                predicted = predicted,
+                tipBitmap = customArtTip,
+                argb = argb,
+                baseWidth = baseWidth,
+                params = params,
+                layerBlendMode = layerBlendMode,
+                isDarkCanvas = isDarkCanvas,
+                alreadyResampled = alreadyResampled,
+            )
+        }
+
         // 2. Dispatch to the exact real rendering engine for this brush
         return when (def.renderEngine) {
             BrushRenderEngine.VECTOR_RIBBON -> drawVectorOrConvexRibbon(
@@ -272,6 +290,93 @@ class ProStrokeRenderer {
                 canvas, strokeId, points, predicted, tool, argb, baseWidth, params, safeZoom, layerBlendMode, alreadyResampled,
             )
         }
+    }
+
+    // =========================================================================
+    // ENGINE 7: DUAL-BRUSH / CUSTOM RASTER TIP (MyPaint CC0 / Krita CC0 / .gbr / .abr / .zip)
+    // Pre-cached in BrushTextureAtlas -> ZERO allocations inside onDraw / TiledCanvasCache!
+    // =========================================================================
+    private fun drawCustomArtTipStamp(
+        canvas: Canvas,
+        strokeId: String?,
+        points: List<StrokePoint>,
+        predicted: Pair<Float, Float>?,
+        tipBitmap: Bitmap,
+        argb: Int,
+        baseWidth: Float,
+        params: StrokeBrushParams,
+        layerBlendMode: BlendModeType,
+        isDarkCanvas: Boolean,
+        alreadyResampled: Boolean,
+    ): Int {
+        val spacing = params.spacing.coerceIn(0.10f, 0.45f)
+        val sens = params.pressureSensitivity.coerceIn(0f, 1f)
+        val tiltSens = params.tiltSensitivity.coerceIn(0f, 1f)
+        val scatter = params.scatter.coerceIn(0f, 1f)
+        val resampled = getOrResamplePoints(strokeId, points, baseWidth, spacingFactor = spacing, alreadyResampled = alreadyResampled)
+        val rngSeed = strokeId?.hashCode() ?: 43
+
+        val effectiveOpacity = params.opacity.coerceIn(0.08f, 1.0f)
+        val targetAlpha = (effectiveOpacity * 255f).toInt().coerceIn(18, 255)
+        val useMultiply = !isDarkCanvas && params.wetness > 0.5f && layerBlendMode == BlendModeType.NORMAL
+        val needsIsolation = effectiveOpacity < 0.99f || useMultiply
+
+        val saveCount = if (needsIsolation) {
+            openIsolatedStrokeLayer(
+                canvas = canvas,
+                points = resampled,
+                predicted = predicted,
+                pad = (baseWidth * (1.5f + scatter * 1.2f)).coerceAtLeast(20f),
+                alphaInt = targetAlpha,
+                useMultiply = useMultiply,
+                layerBlendMode = layerBlendMode,
+            )
+        } else {
+            -1
+        }
+
+        stampPaint.colorFilter = tintFilterFor(argb)
+        stampPaint.xfermode = null
+        stampPaint.blendMode = if (saveCount >= 0) BlendMode.SRC_OVER else toAndroidBlendMode(layerBlendMode)
+
+        val aspectRatio = (tipBitmap.width.toFloat() / tipBitmap.height.coerceAtLeast(1).toFloat()).coerceIn(0.4f, 2.5f)
+        val calls = stampResampledContinuously(
+            canvas = canvas,
+            points = resampled,
+            predicted = predicted,
+        ) { x, y, progress, pressure, tilt, tangentRad, idx ->
+            val startTaper = if (progress < 0.14f) (1f - params.taperStart) + params.taperStart * (progress / 0.14f) else 1f
+            val endTaper = if (progress > 0.72f) (1f - params.taperEnd) + params.taperEnd * ((1f - progress) / 0.28f) else 1f
+            val tiltSpread = if (tilt > 0.25f && tiltSens > 0.05f) 1f + ((tilt - 0.25f).coerceIn(0f, 1f) * tiltSens * 1.4f) else 1f
+            val radius = (baseWidth * 0.54f * ((1f - sens * 0.55f) + sens * (0.35f + 0.95f * pressure)) * startTaper * endTaper * tiltSpread)
+                .coerceAtLeast(2.0f)
+            val rx = radius * if (aspectRatio >= 1f) 1f else aspectRatio
+            val ry = radius / if (aspectRatio >= 1f) aspectRatio else 1f
+
+            val h1 = (((rngSeed + idx * 73) and 0xFF) / 255f - 0.5f)
+            val h2 = (((rngSeed + idx * 137) and 0xFF) / 255f - 0.5f)
+            val sx = x + h1 * baseWidth * scatter * 1.4f
+            val sy = y + h2 * baseWidth * scatter * 1.4f
+
+            val ptRotRad = if (idx in resampled.indices && abs(resampled[idx].rot) > 0.01f) resampled[idx].rot else tangentRad
+            val angleDeg = Math.toDegrees(ptRotRad.toDouble()).toFloat() + params.tipAngleDeg * 0.25f
+
+            val flowAlpha = (params.flow.coerceIn(0.25f, 1.0f) * (0.50f + 0.50f * pressure) * 255f).toInt().coerceIn(30, 255)
+            stampPaint.alpha = if (saveCount >= 0) flowAlpha else ((flowAlpha * effectiveOpacity).toInt().coerceIn(24, 255))
+
+            canvas.save()
+            canvas.translate(sx, sy)
+            canvas.rotate(angleDeg)
+            reusableRect.set(-rx, -ry, rx, ry)
+            canvas.drawBitmap(tipBitmap, null, reusableRect, stampPaint)
+            canvas.restore()
+        }
+
+        if (saveCount >= 0) {
+            canvas.restoreToCount(saveCount)
+            strokeLayerPaint.xfermode = null
+        }
+        return calls
     }
 
     // =========================================================================

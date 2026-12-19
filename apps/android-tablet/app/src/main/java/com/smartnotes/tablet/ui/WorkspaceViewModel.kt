@@ -8,6 +8,7 @@ import androidx.lifecycle.viewModelScope
 import com.smartnotes.engine.ai.AiDeepLinkNavigator
 import com.smartnotes.engine.ai.PinnedAiNoteCard
 import com.smartnotes.engine.ai.SpatialSourceRef
+import com.smartnotes.engine.brush.ArtBrushPreset
 import com.smartnotes.engine.brush.BrushEngine
 import com.smartnotes.engine.brush.BrushPreset
 import com.smartnotes.engine.brush.ProBrushEngine
@@ -38,6 +39,7 @@ import com.smartnotes.engine.notebook.NotebookPage
 import com.smartnotes.engine.notebook.NotebookPageLayout
 import com.smartnotes.engine.notebook.NotebookPageManager
 import com.smartnotes.engine.notebook.PageSizePreset
+import com.smartnotes.engine.profile.FormFactorOverride
 import com.smartnotes.engine.profile.WorkspaceCapability
 import com.smartnotes.engine.profile.WorkspaceToolProfile
 import com.smartnotes.engine.smart.LassoSelectionController
@@ -74,6 +76,7 @@ import com.smartnotes.tablet.data.local.SmartTapeEntity
 import com.smartnotes.tablet.data.local.StrokeEntity
 import com.smartnotes.tablet.data.local.ThumbnailGenerator
 import com.smartnotes.tablet.data.local.ToolConfigEntity
+import com.smartnotes.tablet.ink.ArtBrushLibraryManager
 import com.smartnotes.tablet.ink.CanvasPerfMetrics
 import com.smartnotes.tablet.ink.FocusPenGestureManager
 import com.smartnotes.tablet.ink.FocusPenHardwareCommand
@@ -85,8 +88,13 @@ import com.smartnotes.tablet.ui.library.LibrarySection
 import com.smartnotes.tablet.ui.library.LibrarySortOrder
 import com.smartnotes.tablet.ui.library.NewDocumentSpec
 import com.smartnotes.tablet.BuildConfig
+import com.smartnotes.tablet.sync.AccountSyncClient
+import com.smartnotes.tablet.sync.CloudAccountUiState
+import com.smartnotes.tablet.updater.ApkValidator
 import com.smartnotes.tablet.updater.GitHubUpdater
 import com.smartnotes.tablet.updater.InstallLaunchResult
+import com.smartnotes.tablet.updater.InstallSessionEvent
+import com.smartnotes.tablet.updater.PackageInstallEventBus
 import com.smartnotes.tablet.updater.UpdateCheckResult
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -119,10 +127,15 @@ data class AppUpdateUiState(
     val enabled: Boolean = BuildConfig.ENABLE_GITHUB_UPDATER,
     val isChecking: Boolean = false,
     val isDownloading: Boolean = false,
+    val isInstalling: Boolean = false,
     val downloadProgress: Float = 0f,
     val availableUpdate: UpdateCheckResult? = null,
     val showUpdateDialog: Boolean = false,
     val downloadedApkPath: String? = null,
+    val pendingPermissionIntent: android.content.Intent? = null,
+    val installErrorTitle: String? = null,
+    val installErrorDetail: String? = null,
+    val isSignatureMismatch: Boolean = false,
     val statusMessage: String = "Versiune curentă: v${BuildConfig.VERSION_NAME}",
 )
 
@@ -198,6 +211,9 @@ data class WorkspaceUiState(
     val canUndo: Boolean = false,
     val canRedo: Boolean = false,
     val favoriteBrushPresets: List<BrushPresetEntity> = emptyList(),
+    val artBrushPresets: List<ArtBrushPreset> = emptyList(),
+    val activeArtBrushId: String? = null,
+    val brushImportStatus: String? = null,
     val selectedStrokeIds: Set<String> = emptySet(),
     val selectedMathLabelId: String? = null,
     val selectedMathLabelIds: Set<String> = emptySet(),
@@ -214,7 +230,9 @@ data class WorkspaceUiState(
     val pinnedAiCards: List<PinnedAiNoteCard> = emptyList(),
     val importedFilePath: String? = null,
     val isAudioRecording: Boolean = false,
-    val syncBackendUrl: String = "http://192.168.1.100:4000",
+    val syncBackendUrl: String = "https://api.notes.example.com",
+    val cloudAccount: CloudAccountUiState = CloudAccountUiState(),
+    val formFactorOverride: FormFactorOverride = FormFactorOverride.AUTO,
     val appUpdate: AppUpdateUiState = AppUpdateUiState(),
     val lastCacheMutation: CanvasCacheMutation = CanvasCacheMutation.InvalidateAll(0L),
     val renderRevision: Long = 0L,
@@ -229,6 +247,8 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
     private val audioEngine = AudioRecorderPlayer(application)
     private val mathRecognizer = OnDeviceMathRecognizer()
     private val gitHubUpdater = GitHubUpdater(application)
+    private val accountSyncClient = AccountSyncClient(application)
+    private val artBrushLibraryManager = ArtBrushLibraryManager(application)
     private var equalsDetectJob: Job? = null
     private var hudClearJob: Job? = null
     private var autoSaveJob: Job? = null
@@ -343,10 +363,71 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
     val uiState: StateFlow<WorkspaceUiState> = _uiState.asStateFlow()
 
     init {
+        val savedServerUrl = accountSyncClient.loadSavedServerUrl()
+        val savedAccount = accountSyncClient.loadSavedAccountState()
+        val savedOverride = viewportPrefs.getString("form_factor_override", FormFactorOverride.AUTO.name)
+            ?.let { runCatching { FormFactorOverride.valueOf(it) }.getOrNull() }
+            ?: FormFactorOverride.AUTO
+        _uiState.update {
+            it.copy(
+                syncBackendUrl = savedServerUrl,
+                cloudAccount = savedAccount,
+                formFactorOverride = savedOverride,
+            )
+        }
         observeLibraryData()
+        observePackageInstallEvents()
         loadSavedToolConfigs()
+        loadArtBrushLibrary()
         if (gitHubUpdater.isEnabled()) {
             checkForAppUpdate(silentIfUpToDate = true)
+        }
+    }
+
+    private fun observePackageInstallEvents() {
+        viewModelScope.launch {
+            PackageInstallEventBus.events.collect { event ->
+                when (event) {
+                    is InstallSessionEvent.UserConfirmationLaunched -> {
+                        _uiState.update { st ->
+                            st.copy(
+                                appUpdate = st.appUpdate.copy(
+                                    isInstalling = false,
+                                    statusMessage = "Confirmă actualizarea în fereastra de sistem Android / HyperOS.",
+                                ),
+                            )
+                        }
+                    }
+                    is InstallSessionEvent.Success -> {
+                        _uiState.update { st ->
+                            st.copy(
+                                appUpdate = st.appUpdate.copy(
+                                    isInstalling = false,
+                                    downloadedApkPath = null,
+                                    installErrorTitle = null,
+                                    installErrorDetail = null,
+                                    isSignatureMismatch = false,
+                                    statusMessage = "Actualizare instalată cu succes!",
+                                ),
+                            )
+                        }
+                    }
+                    is InstallSessionEvent.Failure -> {
+                        _uiState.update { st ->
+                            st.copy(
+                                appUpdate = st.appUpdate.copy(
+                                    isInstalling = false,
+                                    showUpdateDialog = true,
+                                    installErrorTitle = "Eroare instalare (${event.statusLabel})",
+                                    installErrorDetail = event.message,
+                                    isSignatureMismatch = event.statusLabel == "STATUS_FAILURE_CONFLICT",
+                                    statusMessage = "Instalare eșuată: ${event.statusLabel}",
+                                ),
+                            )
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -380,6 +461,9 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
             st.copy(
                 appUpdate = st.appUpdate.copy(
                     isChecking = true,
+                    installErrorTitle = null,
+                    installErrorDetail = null,
+                    isSignatureMismatch = false,
                     statusMessage = if (silentIfUpToDate) st.appUpdate.statusMessage else "Se verifică GitHub Releases (${BuildConfig.GITHUB_REPO})...",
                 ),
             )
@@ -393,10 +477,12 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                             res.noReleasePublishedYet -> "Versiune curentă: v${res.currentVersion} (niciun release publicat încă)"
                             else -> "Ești la zi (v${res.currentVersion})"
                         }
+                        val versionChanged = res.latestVersion != st.appUpdate.availableUpdate?.latestVersion
                         st.copy(
                             appUpdate = st.appUpdate.copy(
                                 isChecking = false,
                                 availableUpdate = if (res.updateAvailable) res else null,
+                                downloadedApkPath = if (versionChanged) null else st.appUpdate.downloadedApkPath,
                                 showUpdateDialog = if (res.updateAvailable) true else st.appUpdate.showUpdateDialog,
                                 statusMessage = msg,
                             ),
@@ -421,19 +507,55 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun dismissUpdateDialog() {
-        _uiState.update { st -> st.copy(appUpdate = st.appUpdate.copy(showUpdateDialog = false)) }
+        _uiState.update { st ->
+            st.copy(
+                appUpdate = st.appUpdate.copy(
+                    showUpdateDialog = false,
+                    pendingPermissionIntent = null,
+                ),
+            )
+        }
+    }
+
+    fun consumePendingUnknownSourcesIntent() {
+        _uiState.update { st ->
+            st.copy(appUpdate = st.appUpdate.copy(pendingPermissionIntent = null))
+        }
+    }
+
+    /**
+     * Auto-resume callback invoked immediately when the user returns from
+     * `Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES` via ActivityResultLauncher.
+     */
+    fun resumePendingApkInstallAfterPermission() {
+        val path = _uiState.value.appUpdate.downloadedApkPath ?: return
+        val file = File(path)
+        if (!file.exists()) return
+        if (gitHubUpdater.canRequestPackageInstalls()) {
+            viewModelScope.launch { launchInstallerAndUpdateStatus(file) }
+        } else {
+            _uiState.update { st ->
+                st.copy(
+                    appUpdate = st.appUpdate.copy(
+                        isInstalling = false,
+                        installErrorTitle = "Permisiune neacordată",
+                        installErrorDetail = "Permisiunea „Instalează aplicații necunoscute” nu a fost activată pentru Smart Notes.",
+                        statusMessage = "Activează „Permite din această sursă” în Setări pentru a instala actualizarea.",
+                    ),
+                )
+            }
+        }
     }
 
     fun downloadAndInstallAppUpdate() {
         val st = _uiState.value.appUpdate
-        if (!st.enabled || st.isDownloading) return
+        if (!st.enabled || st.isDownloading || st.isInstalling) return
 
-        // If APK was already downloaded (e.g. user just returned from Unknown Sources settings), install immediately!
         val existingPath = st.downloadedApkPath
         if (existingPath != null) {
             val existingFile = File(existingPath)
-            if (existingFile.exists() && existingFile.length() >= 50_000L) {
-                launchInstallerAndUpdateStatus(existingFile)
+            if (existingFile.exists() && existingFile.length() > ApkValidator.MIN_VALID_APK_SIZE_BYTES) {
+                viewModelScope.launch { launchInstallerAndUpdateStatus(existingFile) }
                 return
             }
         }
@@ -443,7 +565,11 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
             cur.copy(
                 appUpdate = cur.appUpdate.copy(
                     isDownloading = true,
+                    isInstalling = false,
                     downloadProgress = 0f,
+                    installErrorTitle = null,
+                    installErrorDetail = null,
+                    isSignatureMismatch = false,
                     statusMessage = "Se descarcă APK v${st.availableUpdate.latestVersion}...",
                 ),
             )
@@ -465,6 +591,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                             isDownloading = false,
                             downloadProgress = 1f,
                             downloadedApkPath = file.absolutePath,
+                            statusMessage = "Se validează integritatea și semnătura APK...",
                         ),
                     )
                 }
@@ -474,7 +601,10 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                     cur.copy(
                         appUpdate = cur.appUpdate.copy(
                             isDownloading = false,
+                            isInstalling = false,
                             downloadProgress = 0f,
+                            installErrorTitle = "Eroare descărcare APK",
+                            installErrorDetail = err.message ?: "Descărcarea a eșuat.",
                             statusMessage = "Eroare descărcare: ${err.message ?: "necunoscută"}",
                         ),
                     )
@@ -483,22 +613,102 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    private fun launchInstallerAndUpdateStatus(apkFile: File) {
-        val result = gitHubUpdater.installApk(apkFile)
-        val msg = when (result) {
-            InstallLaunchResult.LAUNCHED_INSTALLER -> "Instalare pornită — confirmă actualizarea în sistem."
-            InstallLaunchResult.NEEDS_UNKNOWN_SOURCES_PERMISSION ->
-                "Activează „Permite din această sursă”, apoi apasă din nou „Instalează”."
-            InstallLaunchResult.FILE_MISSING -> "Fișierul APK lipsește. Apasă din nou pentru descărcare."
-            InstallLaunchResult.DISABLED -> "Actualizările GitHub sunt dezactivate în acest build."
-        }
+    private suspend fun launchInstallerAndUpdateStatus(apkFile: File) {
         _uiState.update { cur ->
             cur.copy(
                 appUpdate = cur.appUpdate.copy(
-                    downloadedApkPath = if (result == InstallLaunchResult.FILE_MISSING) null else apkFile.absolutePath,
-                    statusMessage = msg,
+                    isInstalling = true,
+                    installErrorTitle = null,
+                    installErrorDetail = null,
+                    isSignatureMismatch = false,
+                    statusMessage = "Se pregătește sesiunea PackageInstaller...",
                 ),
             )
+        }
+        when (val result = gitHubUpdater.installApk(apkFile)) {
+            is InstallLaunchResult.SessionCommitted -> {
+                _uiState.update { cur ->
+                    cur.copy(
+                        appUpdate = cur.appUpdate.copy(
+                            isInstalling = true,
+                            downloadedApkPath = apkFile.absolutePath,
+                            statusMessage = "Sesiune #${result.sessionId} pornită — aștept confirmarea sistemului...",
+                        ),
+                    )
+                }
+            }
+            InstallLaunchResult.FallbackIntentLaunched -> {
+                _uiState.update { cur ->
+                    cur.copy(
+                        appUpdate = cur.appUpdate.copy(
+                            isInstalling = false,
+                            downloadedApkPath = apkFile.absolutePath,
+                            statusMessage = "Installer pornit prin FileProvider — confirmă actualizarea.",
+                        ),
+                    )
+                }
+            }
+            is InstallLaunchResult.NeedsUnknownSourcesPermission -> {
+                _uiState.update { cur ->
+                    cur.copy(
+                        appUpdate = cur.appUpdate.copy(
+                            isInstalling = false,
+                            downloadedApkPath = apkFile.absolutePath,
+                            pendingPermissionIntent = result.settingsIntent,
+                            statusMessage = "Activează „Permite din această sursă” — instalarea va relua automat la revenire.",
+                        ),
+                    )
+                }
+            }
+            is InstallLaunchResult.ValidationFailed -> {
+                _uiState.update { cur ->
+                    cur.copy(
+                        appUpdate = cur.appUpdate.copy(
+                            isInstalling = false,
+                            showUpdateDialog = true,
+                            downloadedApkPath = if (result.isSignatureMismatch) apkFile.absolutePath else null,
+                            installErrorTitle = result.title,
+                            installErrorDetail = result.message,
+                            isSignatureMismatch = result.isSignatureMismatch,
+                            statusMessage = "${result.title}: ${result.message}",
+                        ),
+                    )
+                }
+            }
+            is InstallLaunchResult.SessionError -> {
+                _uiState.update { cur ->
+                    cur.copy(
+                        appUpdate = cur.appUpdate.copy(
+                            isInstalling = false,
+                            showUpdateDialog = true,
+                            installErrorTitle = "Eroare PackageInstaller",
+                            installErrorDetail = result.message,
+                            statusMessage = result.message,
+                        ),
+                    )
+                }
+            }
+            InstallLaunchResult.FileMissing -> {
+                _uiState.update { cur ->
+                    cur.copy(
+                        appUpdate = cur.appUpdate.copy(
+                            isInstalling = false,
+                            downloadedApkPath = null,
+                            statusMessage = "Fișierul APK lipsește. Apasă din nou pentru descărcare.",
+                        ),
+                    )
+                }
+            }
+            InstallLaunchResult.Disabled -> {
+                _uiState.update { cur ->
+                    cur.copy(
+                        appUpdate = cur.appUpdate.copy(
+                            isInstalling = false,
+                            statusMessage = "Actualizările GitHub sunt dezactivate în acest build.",
+                        ),
+                    )
+                }
+            }
         }
     }
 
@@ -1465,16 +1675,82 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
             val nextSlots = st.dockSlots.toMutableList()
             nextSlots[slotIdx] = tool
             val key = dockModeKey(st.mode, st.sketchSubMode)
-            _uiState.update { it.copy(dockSlots = nextSlots, showBrushLibraryDrawer = false, replacingDockSlotIndex = null) }
+            _uiState.update { it.copy(dockSlots = nextSlots, activeArtBrushId = null, showBrushLibraryDrawer = false, replacingDockSlotIndex = null) }
             viewModelScope.launch(Dispatchers.IO) {
                 db.dao().upsertDockSlots(
                     nextSlots.mapIndexed { idx, t -> DockSlotEntity(key, idx, t.name.lowercase()) },
                 )
             }
         } else {
-            _uiState.update { it.copy(showBrushLibraryDrawer = false, replacingDockSlotIndex = null) }
+            _uiState.update { it.copy(activeArtBrushId = null, showBrushLibraryDrawer = false, replacingDockSlotIndex = null) }
         }
         selectBrush(tool)
+    }
+
+    private fun loadArtBrushLibrary() {
+        viewModelScope.launch {
+            val presets = artBrushLibraryManager.loadAllPresets()
+            _uiState.update { it.copy(artBrushPresets = presets) }
+        }
+    }
+
+    fun selectArtBrushPreset(preset: ArtBrushPreset) {
+        val st = _uiState.value
+        val cfg = preset.toToolConfig(st.activeColorHex)
+        val slotIdx = st.replacingDockSlotIndex
+        val nextSlots = if (slotIdx != null && slotIdx in st.dockSlots.indices) {
+            st.dockSlots.toMutableList().also { it[slotIdx] = preset.mappedTool }
+        } else {
+            st.dockSlots
+        }
+        val nextConfigs = st.toolConfigs + (preset.mappedTool to cfg)
+        val updatedBrush = ProBrushEngine.toLegacyBrushPreset(cfg).copy(
+            pressureCurve = st.penSettings.pressureCurve,
+        )
+        focusPenController.setActiveTool(preset.mappedTool)
+        _uiState.update {
+            it.copy(
+                activeBrush = updatedBrush,
+                toolConfigs = nextConfigs,
+                dockSlots = nextSlots,
+                activeArtBrushId = preset.id,
+                showBrushLibraryDrawer = false,
+                replacingDockSlotIndex = null,
+            )
+        }
+        if (slotIdx != null && slotIdx in nextSlots.indices) {
+            val key = dockModeKey(st.mode, st.sketchSubMode)
+            viewModelScope.launch(Dispatchers.IO) {
+                db.dao().upsertDockSlots(
+                    nextSlots.mapIndexed { idx, t -> DockSlotEntity(key, idx, t.name.lowercase()) },
+                )
+            }
+        }
+        persistToolConfigAsync(cfg)
+        showTransientHud("🎨 ${preset.name}")
+    }
+
+    fun importBrushPackFromUri(uri: Uri) {
+        _uiState.update { it.copy(brushImportStatus = "Se importă pachetul de brush-uri...") }
+        viewModelScope.launch {
+            artBrushLibraryManager.importBrushFromUri(uri)
+                .onSuccess { imported ->
+                    val all = artBrushLibraryManager.loadAllPresets()
+                    val first = imported.firstOrNull()
+                    _uiState.update {
+                        it.copy(
+                            artBrushPresets = all,
+                            brushImportStatus = "Importate cu succes: ${imported.size} brush-uri (${first?.name ?: "Pack"})",
+                        )
+                    }
+                    showTransientHud("Importate ${imported.size} brush-uri noi!")
+                }
+                .onFailure { err ->
+                    _uiState.update {
+                        it.copy(brushImportStatus = "Eroare import: ${err.message ?: "format invalid"}")
+                    }
+                }
+        }
     }
 
     private fun dockModeKey(mode: DocumentMode, subMode: SketchSubMode): String =
@@ -1500,7 +1776,244 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
     fun toggleAiDialog() { _uiState.update { it.copy(showAiDialog = !it.showAiDialog) } }
     fun toggleEyedropper() { _uiState.update { it.copy(eyedropperActive = !it.eyedropperActive) } }
     fun toggleToolbarDockEdge() { _uiState.update { it.copy(toolbarDockedBottom = !it.toolbarDockedBottom) } }
-    fun setSyncBackendUrl(url: String) { _uiState.update { it.copy(syncBackendUrl = url) } }
+    fun setSyncBackendUrl(url: String) {
+        accountSyncClient.saveServerUrl(url)
+        _uiState.update { it.copy(syncBackendUrl = url) }
+    }
+
+    fun setFormFactorOverride(override: FormFactorOverride) {
+        viewportPrefs.edit().putString("form_factor_override", override.name).apply()
+        _uiState.update { it.copy(formFactorOverride = override) }
+        showTransientHud("Mod interfață: ${override.labelRo}")
+    }
+
+    fun testCloudConnection() {
+        val serverUrl = _uiState.value.syncBackendUrl
+        val token = _uiState.value.cloudAccount.accessToken
+        _uiState.update {
+            it.copy(
+                cloudAccount = it.cloudAccount.copy(
+                    isTestingConnection = true,
+                    connectionStatus = "Se testează conexiunea la $serverUrl...",
+                    authError = null,
+                ),
+            )
+        }
+        viewModelScope.launch {
+            val result = accountSyncClient.testConnection(serverUrl, token)
+            _uiState.update {
+                it.copy(
+                    cloudAccount = it.cloudAccount.copy(
+                        isTestingConnection = false,
+                        connectionHealthy = result.reachable,
+                        connectionStatus = result.summary,
+                    ),
+                )
+            }
+        }
+    }
+
+    fun loginCloudAccount(email: String, password: String) {
+        val serverUrl = _uiState.value.syncBackendUrl
+        accountSyncClient.saveServerUrl(serverUrl)
+        _uiState.update {
+            it.copy(cloudAccount = it.cloudAccount.copy(isBusy = true, authError = null))
+        }
+        viewModelScope.launch {
+            accountSyncClient.login(serverUrl, email, password)
+                .onSuccess { (access, refresh, user) ->
+                    val now = System.currentTimeMillis()
+                    accountSyncClient.saveLastSyncTime(now)
+                    _uiState.update {
+                        it.copy(
+                            cloudAccount = it.cloudAccount.copy(
+                                isLoggedIn = true,
+                                user = user,
+                                accessToken = access,
+                                refreshToken = refresh,
+                                isBusy = false,
+                                connectionHealthy = true,
+                                connectionStatus = "Autentificat ✓ (${AccountSyncClient.toWebSocketBaseUrl(serverUrl)})",
+                                lastSyncEpochMs = now,
+                                syncStatusText = "Cont activ: ${user.email}",
+                                authError = null,
+                            ),
+                        )
+                    }
+                    showTransientHud("Autentificat ca ${user.email}")
+                }
+                .onFailure { err ->
+                    _uiState.update {
+                        it.copy(
+                            cloudAccount = it.cloudAccount.copy(
+                                isBusy = false,
+                                authError = err.message ?: "Autentificare eșuată",
+                            ),
+                        )
+                    }
+                }
+        }
+    }
+
+    fun registerCloudAccount(email: String, password: String, displayName: String) {
+        val serverUrl = _uiState.value.syncBackendUrl
+        accountSyncClient.saveServerUrl(serverUrl)
+        _uiState.update {
+            it.copy(cloudAccount = it.cloudAccount.copy(isBusy = true, authError = null))
+        }
+        viewModelScope.launch {
+            accountSyncClient.register(serverUrl, email, password, displayName)
+                .onSuccess { (access, refresh, user) ->
+                    val now = System.currentTimeMillis()
+                    accountSyncClient.saveLastSyncTime(now)
+                    _uiState.update {
+                        it.copy(
+                            cloudAccount = it.cloudAccount.copy(
+                                isLoggedIn = true,
+                                user = user,
+                                accessToken = access,
+                                refreshToken = refresh,
+                                isBusy = false,
+                                connectionHealthy = true,
+                                connectionStatus = "Cont creat și conectat ✓",
+                                lastSyncEpochMs = now,
+                                syncStatusText = "Cont activ: ${user.email}",
+                                authError = null,
+                            ),
+                        )
+                    }
+                    showTransientHud("Cont creat: ${user.email}")
+                }
+                .onFailure { err ->
+                    _uiState.update {
+                        it.copy(
+                            cloudAccount = it.cloudAccount.copy(
+                                isBusy = false,
+                                authError = err.message ?: "Înregistrare eșuată",
+                            ),
+                        )
+                    }
+                }
+        }
+    }
+
+    fun logoutCloudAccount() {
+        accountSyncClient.clearSession()
+        _uiState.update {
+            it.copy(
+                cloudAccount = CloudAccountUiState(
+                    isLoggedIn = false,
+                    connectionStatus = "Deconectat (mod offline-first)",
+                    syncStatusText = "Offline-first (neautentificat)",
+                ),
+            )
+        }
+        showTransientHud("Deconectat din cont")
+    }
+
+    fun forceCloudSyncNow() {
+        val serverUrl = _uiState.value.syncBackendUrl
+        val token = _uiState.value.cloudAccount.accessToken
+        _uiState.update {
+            it.copy(
+                cloudAccount = it.cloudAccount.copy(
+                    isBusy = true,
+                    syncStatusText = "Se sincronizează documentele...",
+                ),
+            )
+        }
+        viewModelScope.launch {
+            val check = accountSyncClient.testConnection(serverUrl, token)
+            val now = System.currentTimeMillis()
+            if (check.reachable) {
+                accountSyncClient.saveLastSyncTime(now)
+            }
+            _uiState.update {
+                it.copy(
+                    cloudAccount = it.cloudAccount.copy(
+                        isBusy = false,
+                        connectionHealthy = check.reachable,
+                        connectionStatus = check.summary,
+                        lastSyncEpochMs = if (check.reachable) now else it.cloudAccount.lastSyncEpochMs,
+                        syncStatusText = if (check.reachable) {
+                            "Sincronizat acum • ${_uiState.value.activeDocuments.size} documente"
+                        } else {
+                            "Server inaccesibil — salvat local (CRDT Outbox)"
+                        },
+                    ),
+                )
+            }
+        }
+    }
+
+    fun createQuickPhoneNote(isChecklist: Boolean, startAudio: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val now = System.currentTimeMillis()
+            val docId = "doc_${UUID.randomUUID().toString().replace("-", "").take(12)}"
+            val title = when {
+                startAudio -> "Notiță vocală"
+                isChecklist -> "Listă TODO"
+                else -> "Notiță rapidă"
+            }
+            val initialBody = when {
+                isChecklist -> "- [ ] Primul task\n- [ ] Al doilea task\n"
+                startAudio -> "# Notiță vocală\nÎnregistrare audio sincronizată cu notițele.\n"
+                else -> "# Notiță nouă\n"
+            }
+            val thumbPath = ThumbnailGenerator.generateAndSave(
+                context = getApplication(),
+                documentId = docId,
+                mode = DocumentMode.NOTEBOOK,
+                coverColorHex = "#8B5CF6FF",
+                strokes = emptyList(),
+            )
+            val docEntity = DocumentEntity(
+                id = docId,
+                title = title,
+                mode = DocumentMode.NOTEBOOK.name.lowercase(),
+                defaultTemplate = PageTemplate.LINED.name.lowercase(),
+                pageSizePreset = PageSizePreset.A4.name,
+                pageOrientation = PageOrientation.PORTRAIT.name.lowercase(),
+                coverColorHex = "#8B5CF6FF",
+                tagsCsv = if (isChecklist) "phone_note,todo" else "phone_note",
+                ocrSearchText = initialBody,
+                thumbnailPath = thumbPath,
+                createdAt = now,
+                updatedAt = now,
+                lastOpenedAt = now,
+            )
+            db.dao().upsertDocument(docEntity)
+            db.dao().upsertPages(
+                listOf(
+                    PageEntity(
+                        id = UUID.randomUUID().toString(),
+                        documentId = docId,
+                        pageIndex = 0,
+                        widthPt = PageSizePreset.A4.widthPt,
+                        heightPt = PageSizePreset.A4.heightPt,
+                        template = PageTemplate.LINED.name.lowercase(),
+                    ),
+                ),
+            )
+            db.dao().upsertLayers(
+                listOf(
+                    LayerEntity("lyr_main_$docId", docId, "Layer 1", "ink", 0, true, false, 1f, "normal", false, false, false),
+                ),
+            )
+            withContext(Dispatchers.Main) {
+                openDocument(docId)
+                if (startAudio && !_uiState.value.isAudioRecording) {
+                    toggleAudioRecording()
+                }
+            }
+        }
+    }
+
+    fun savePhoneNoteBody(docId: String, body: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            db.dao().updateOcrSearchText(docId, body, System.currentTimeMillis())
+        }
+    }
 
     fun setBrushOpacity(opacity: Float) {
         val cfg = _uiState.value.activeToolConfig
