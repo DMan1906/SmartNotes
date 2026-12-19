@@ -3,13 +3,11 @@ package com.smartnotes.tablet.ink
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.BlurMaskFilter
 import android.graphics.Canvas
 import android.graphics.DashPathEffect
+import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
-import android.graphics.PorterDuff
-import android.graphics.PorterDuffXfermode
 import android.graphics.RectF
 import android.os.Build
 import android.os.Handler
@@ -23,6 +21,7 @@ import android.widget.FrameLayout
 import com.smartnotes.engine.ai.PinnedAiNoteCard
 import com.smartnotes.engine.brush.BrushEngine
 import com.smartnotes.engine.brush.BrushPreset
+import com.smartnotes.engine.brush.ContinuousArcResampler
 import com.smartnotes.engine.brush.ProBrushEngine
 import com.smartnotes.engine.brush.ToolConfig
 import com.smartnotes.engine.color.ColorMath
@@ -42,7 +41,11 @@ import com.smartnotes.engine.model.StrokePoint
 import com.smartnotes.engine.model.VectorStroke
 import com.smartnotes.engine.notebook.NotebookPage
 import com.smartnotes.engine.notebook.NotebookPageLayout
-import com.smartnotes.engine.smart.RecognizedShapeKind
+import com.smartnotes.engine.smart.LassoDownResult
+import com.smartnotes.engine.smart.LassoHandle
+import com.smartnotes.engine.smart.LassoSelectionController
+import com.smartnotes.engine.smart.LassoState
+import com.smartnotes.engine.smart.LassoTransform
 import com.smartnotes.engine.smart.ShapeHoldDetector
 import com.smartnotes.engine.smart.ShapeSnapClassifier
 import com.smartnotes.engine.smart.ShapeSnapRecognizer
@@ -52,11 +55,16 @@ import com.smartnotes.engine.smart.toShapeType
 import com.smartnotes.engine.spatial.CanvasViewportController
 import com.smartnotes.engine.spatial.SpatialRTree
 import com.smartnotes.engine.spatial.ViewportConstraints
+import com.smartnotes.engine.stylus.FilterTouchSample
 import com.smartnotes.engine.stylus.FingerInputMode
 import com.smartnotes.engine.stylus.FocusPenInputController
 import com.smartnotes.engine.stylus.HapticCue
 import com.smartnotes.engine.stylus.HoverCursorState
+import com.smartnotes.engine.stylus.InputFilterResult
+import com.smartnotes.engine.stylus.InputRejectionFilter
 import com.smartnotes.engine.stylus.PenAction
+import com.smartnotes.engine.stylus.PointerKind
+import com.smartnotes.engine.stylus.PointerPhase
 import com.smartnotes.engine.tools.CadSnapEngine
 import com.smartnotes.engine.tools.PrecisionGuidesState
 import com.smartnotes.engine.tools.RulerAndProtractor
@@ -65,12 +73,15 @@ import com.smartnotes.engine.tools.SymmetryConfig
 import com.smartnotes.engine.tools.SymmetryMode
 import com.smartnotes.tablet.data.local.CanvasTextLabelEntity
 import com.smartnotes.tablet.pdf.AndroidPdfiumRenderer
+import com.smartnotes.tablet.ui.CanvasCacheMutation
 import java.io.File
 import java.util.UUID
 import kotlin.math.abs
 import kotlin.math.atan2
+import kotlin.math.ceil
 import kotlin.math.cos
 import kotlin.math.hypot
+import kotlin.math.roundToInt
 import kotlin.math.sin
 
 data class CanvasPerfMetrics(
@@ -80,14 +91,15 @@ data class CanvasPerfMetrics(
 )
 
 /**
- * Native 120Hz Hardware-Accelerated Canvas Surface for Xiaomi Pad 8 Pro + Focus Pen Pro.
+ * Industry-Standard 120Hz Hardware-Accelerated Canvas Surface for Xiaomi Pad 8 Pro + Focus Pen Pro.
  *
- * All 5 Field Fixes integrated:
- * 1. GPU AGSL RuntimeShader endless grid + O(1) LOD + cached stroke Paths + zero onDraw allocations + FPS HUD
- * 2. Interactive MathResultObject selection, drag-move, 4-corner resize, rotation handle, Lasso & Eraser deletion
- * 3. Sharp Miter corners (Paint.Join.MITER, lineTo + close) for snapped Squares, Rectangles & Triangles
- * 4. Scribble-to-Erase disabled in SKETCH/DRAWING and OFF by default (Notebook writing pens only when enabled)
- * 5. Full Pressure/Tilt/Barrel-Roll multi-brush physics + Smudge pigment sampling
+ * Architecture:
+ * 1. Precision / Partial Eraser (live geometric splitting + DRAWING raster DstOut + atomic Undo + adaptive ring cursor)
+ * 2. 4-Layer Input Rejection Filter (strict TOOL_TYPE & FLAG_CANCELED, 500ms stylus proximity lockout,
+ *    3dp/45ms speculative anti-dot buffer, <12ms & <=0.005f micro-tap noise rejection)
+ * 3. Convex Capsules / Chisel Convex Hulls + per-stroke saveLayerAlpha isolation (zero holes / bowties)
+ * 4. ContinuousArcResampler (persistent residualDistance) + 512x512 TiledCanvasCache (O(1) dry ink + wet ink split)
+ * 5. Full LassoSelectionController (polygon >40% selection, 8 resize handles + rotate + drag move + 120Hz Matrix preview)
  */
 @SuppressLint("ViewConstructor")
 class JetpackInkCanvasView(
@@ -98,6 +110,12 @@ class JetpackInkCanvasView(
     private val onPenActions: (List<PenAction>) -> Unit,
     private val onEyedropperSampled: (String) -> Unit = {},
     private val onLassoSelectionChanged: (Set<String>, Set<String>, Set<String>) -> Unit = { _, _, _ -> },
+    private val onLassoTransformCommitted: (Set<String>, Set<String>, Set<String>, LassoTransform) -> Unit = { _, _, _, _ -> },
+    private val strokeLookup: (String) -> VectorStroke? = { null },
+    private val onEraseSessionStarted: () -> Unit = {},
+    private val onEraseStep: (Float, Float, Float, BrushTool) -> BoundingBox? = { _, _, _, _ -> null },
+    private val onEraseSessionCommitted: () -> Unit = {},
+    private val onEraseSessionCanceled: () -> Unit = {},
     private val onSmartTapeCreated: (BoundingBox) -> Unit = {},
     private val onSmartTapeTapped: (SmartTapeBlock) -> Unit = {},
     private val onSmartTapeLongPressed: (SmartTapeBlock, Float, Float) -> Unit = { _, _, _ -> },
@@ -118,10 +136,20 @@ class JetpackInkCanvasView(
     private val onPerfMetrics: (CanvasPerfMetrics) -> Unit = {},
 ) : FrameLayout(context) {
 
+    private val density = resources.displayMetrics.density
     private val mainHandler = Handler(Looper.getMainLooper())
     private val bridge = FocusPenAndroidBridge(this, controller)
-    private val renderView = UnifiedCanvasRenderView(context, onPerfMetrics)
+    private val renderView = UnifiedCanvasRenderView(context, density, onPerfMetrics)
     val viewportController = CanvasViewportController()
+
+    // Area 2: 4-Layer Input Rejection Filter (strict TOOL_TYPE, 500ms lockout, 3dp/45ms buffer, anti-noise)
+    private val inputFilter = InputRejectionFilter(density = density)
+
+    // Area 4A: Persistent Continuous Arc-Length + Catmull-Rom Wet Ink Resampler
+    private val wetResampler = ContinuousArcResampler()
+
+    // Area 5: Complete Lasso Selection & Transform State Machine
+    private val lassoController = LassoSelectionController()
 
     private var activeStrokePointerId: Int? = null
     private var activeStrokeStartMs: Long = 0L
@@ -130,13 +158,17 @@ class JetpackInkCanvasView(
     private val activeRawPoints = mutableListOf<StrokePoint>()
     private var predictedWorldPoint: Pair<Float, Float>? = null
     private var activeSmudgeColorHex: String? = null
+    private var isLiveErasing: Boolean = false
+    private var lastEraseWorldX: Float = Float.NaN
+    private var lastEraseWorldY: Float = Float.NaN
+    private var lastAppliedCacheSeq: Long = -1L
 
-    // Fix 3 & 4: Live Shape Snap (450ms hold, 14dp jitter tolerance, live resize/rotate before lift)
+    // Preserved: Live Shape Snap (450ms hold, 14dp jitter tolerance, live resize/rotate before lift)
     private var pendingHoldRunnable: Runnable? = null
     private var activeSnappedShape: ShapeSnapResult? = null
     private val shapeHoldDetector = ShapeHoldDetector(
-        jitterTolerancePx = 14f * resources.displayMetrics.density,
-        minArcLengthPx = 24f * resources.displayMetrics.density,
+        jitterTolerancePx = 14f * density,
+        minArcLengthPx = 24f * density,
         holdDelayMs = 450L,
         scheduleTimer = { delayMs, onFire ->
             pendingHoldRunnable?.let { mainHandler.removeCallbacks(it) }
@@ -150,7 +182,7 @@ class JetpackInkCanvasView(
         },
     )
 
-    // Fix 2: Interactive MathResultObject transform gesture state
+    // Interactive MathResultObject transform gesture state
     private enum class LabelTransformOp { NONE, MOVE, RESIZE, ROTATE }
     private var activeLabelOp: LabelTransformOp = LabelTransformOp.NONE
     private var activeLabelSnapshot: CanvasTextLabelEntity? = null
@@ -158,7 +190,7 @@ class JetpackInkCanvasView(
     private var labelDragStartWorldX: Float = 0f
     private var labelDragStartWorldY: Float = 0f
 
-    // Bug 5: Interactive AI Note Card transform gesture state (move + corner/edge resize)
+    // Interactive AI Note Card transform gesture state
     private enum class AiCardTransformOp { NONE, MOVE, RESIZE_TL, RESIZE_TR, RESIZE_BR, RESIZE_BL, RESIZE_RIGHT, RESIZE_BOTTOM }
     private var activeAiCardOp: AiCardTransformOp = AiCardTransformOp.NONE
     private var activeAiCardSnapshot: PinnedAiNoteCard? = null
@@ -173,8 +205,16 @@ class JetpackInkCanvasView(
     private var pendingTapeLongPress: Runnable? = null
     private var tapeLongPressFired: Boolean = false
 
-    // Multi-touch navigation state machine
-    private enum class TouchMode { NONE, DRAWING, ONE_FINGER_PAN, TWO_FINGER_TRANSFORM, LABEL_TRANSFORM, AI_CARD_TRANSFORM }
+    // Multi-touch navigation & transform state machine
+    private enum class TouchMode {
+        NONE,
+        DRAWING,
+        ONE_FINGER_PAN,
+        TWO_FINGER_TRANSFORM,
+        LABEL_TRANSFORM,
+        AI_CARD_TRANSFORM,
+        LASSO_TRANSFORM,
+    }
     private var touchMode: TouchMode = TouchMode.NONE
     private var lastPanX: Float = 0f
     private var lastPanY: Float = 0f
@@ -204,6 +244,9 @@ class JetpackInkCanvasView(
 
     var documentMode: DocumentMode = DocumentMode.SKETCH
         set(value) {
+            if (field != value) {
+                renderView.invalidateTileCacheAll()
+            }
             field = value
             viewportController.updateConstraints(
                 ViewportConstraints.forMode(value, controller.getSettings().allowCanvasRotation),
@@ -226,7 +269,7 @@ class JetpackInkCanvasView(
     var eyedropperActive: Boolean = false
     var highlighterAutoStraight: Boolean = false
     var shapeSnapEnabled: Boolean = true
-    var scribbleToEraseEnabled: Boolean = false // Fix 4: OFF by default!
+    var scribbleToEraseEnabled: Boolean = false
     var symmetryConfig: SymmetryConfig = SymmetryConfig()
         set(value) {
             field = value
@@ -249,12 +292,20 @@ class JetpackInkCanvasView(
         set(value) {
             field = value
             renderView.selectedStrokeIds = value
+            syncLassoSelectionFromState()
             renderView.invalidate()
         }
     var selectedMathLabelId: String? = null
         set(value) {
             field = value
             renderView.selectedMathLabelId = value
+            renderView.invalidate()
+        }
+    var selectedMathLabelIds: Set<String> = emptySet()
+        set(value) {
+            field = value
+            renderView.selectedMathLabelIds = value
+            syncLassoSelectionFromState()
             renderView.invalidate()
         }
     var selectedAiCardId: String? = null
@@ -267,6 +318,7 @@ class JetpackInkCanvasView(
         set(value) {
             field = value
             renderView.selectedAiCardIds = value
+            syncLassoSelectionFromState()
             renderView.invalidate()
         }
     var smartTapes: List<SmartTapeBlock> = emptyList()
@@ -279,12 +331,18 @@ class JetpackInkCanvasView(
         set(value) {
             field = value
             renderView.canvasTextLabels = value
+            if (lassoController.hasSelection && !lassoController.isTransforming) {
+                syncLassoSelectionFromState()
+            }
             renderView.invalidate()
         }
     var pinnedAiCards: List<PinnedAiNoteCard> = emptyList()
         set(value) {
             field = value
             renderView.pinnedAiCards = value
+            if (lassoController.hasSelection && !lassoController.isTransforming) {
+                syncLassoSelectionFromState()
+            }
             renderView.invalidate()
         }
     var importedPdfPath: String? = null
@@ -328,26 +386,91 @@ class JetpackInkCanvasView(
         }
     }
 
+    fun applyCacheMutation(mutation: CanvasCacheMutation) {
+        if (mutation.seq == lastAppliedCacheSeq) return
+        lastAppliedCacheSeq = mutation.seq
+        when (mutation) {
+            is CanvasCacheMutation.IncrementalCommit -> {
+                renderView.commitStrokesIncremental(mutation.strokes)
+            }
+            is CanvasCacheMutation.InvalidateRegion -> {
+                renderView.invalidateTileBounds(mutation.bounds, mutation.layerId)
+            }
+            is CanvasCacheMutation.InvalidateAll -> {
+                renderView.invalidateTileCacheAll()
+            }
+        }
+    }
+
     fun updateSceneContent(
         layers: List<CanvasLayer>,
         rTree: SpatialRTree<VectorStroke>,
         clearPathCache: Boolean = false,
     ) {
-        if (clearPathCache) renderView.clearPathCache()
-        renderView.layers = layers
+        if (clearPathCache) {
+            renderView.clearPathCache()
+            renderView.invalidateTileCacheAll()
+        }
+        renderView.updateLayers(layers)
         renderView.rTree = rTree
+        if (lassoController.hasSelection && !lassoController.isTransforming) {
+            syncLassoSelectionFromState()
+        }
         renderView.invalidate()
+    }
+
+    private fun syncLassoSelectionFromState() {
+        if (lassoController.isTransforming) return
+        val sIds = selectedStrokeIds
+        val lIds = selectedMathLabelIds
+        val aIds = selectedAiCardIds
+        if (sIds.isEmpty() && lIds.isEmpty() && aIds.isEmpty()) {
+            lassoController.clearSelection()
+            renderView.lassoSelectionBounds = null
+            return
+        }
+        var unionBox: BoundingBox? = null
+        for (id in sIds) {
+            val s = strokeLookup(id) ?: continue
+            val b = s.bbox.expandBy((s.baseWidth * 0.5f).coerceAtLeast(4f))
+            unionBox = unionBox?.union(b) ?: b
+        }
+        for (lbl in canvasTextLabels) {
+            if (lbl.id in lIds) {
+                val b = lbl.worldBoundingBox()
+                unionBox = unionBox?.union(b) ?: b
+            }
+        }
+        for (card in visibleAiCards()) {
+            if (card.cardId in aIds) {
+                val b = card.worldBoundingBox()
+                unionBox = unionBox?.union(b) ?: b
+            }
+        }
+        lassoController.setSelection(unionBox, sIds, lIds, aIds)
+        renderView.lassoSelectionBounds = unionBox
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         val actionMasked = event.actionMasked
         val actionIdx = event.actionIndex
+        val primaryToolType = event.getToolType(actionIdx)
+        val primaryKind = mapMotionToolType(primaryToolType)
+        val isStylusEvent = primaryKind == PointerKind.STYLUS || primaryKind == PointerKind.STYLUS_ERASER
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+        // Layer 2: Record stylus activity timestamp for 500ms Stylus Proximity Lockout
+        if (isStylusEvent) {
+            inputFilter.recordStylusActivity(event.eventTime)
+        }
+
+        // Layer 1B: Mandatory Android 13+ FLAG_CANCELED palm-rejection check on UP / POINTER_UP / CANCEL / any action
+        val isCanceledFlag = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             (event.flags and MotionEvent.FLAG_CANCELED) != 0
-        ) {
-            cancelActiveStroke()
+        if (isCanceledFlag || actionMasked == MotionEvent.ACTION_CANCEL) {
+            cancelActiveStrokeOrErase()
             cancelTapeLongPress()
+            if (touchMode == TouchMode.LASSO_TRANSFORM) abortLassoTransform()
+            inputFilter.resetStrokeState()
             resetTouchMode()
             return true
         }
@@ -357,64 +480,104 @@ class JetpackInkCanvasView(
             return true
         }
 
-        val primaryToolType = event.getToolType(actionIdx)
-        val isStylusEvent = primaryToolType == MotionEvent.TOOL_TYPE_STYLUS ||
-            primaryToolType == MotionEvent.TOOL_TYPE_ERASER
-        val isLargePalm = !isStylusEvent &&
-            (primaryToolType == MotionEvent.TOOL_TYPE_UNKNOWN ||
-                event.getTouchMajor(actionIdx) >= FocusPenInputController.PALM_TOUCH_MAJOR_THRESHOLD_PX)
-        if (isLargePalm) return true
+        // Reject large palm contacts immediately before any gesture/transform
+        if (inputFilter.isPalmContact(primaryKind, event.getTouchMajor(actionIdx), event.getSize(actionIdx))) {
+            if (touchMode == TouchMode.DRAWING && activeStrokePointerId == event.getPointerId(actionIdx)) {
+                cancelActiveStrokeOrErase()
+                resetTouchMode()
+            }
+            return true
+        }
 
-        // Bug 5: Active AI Note Card handle drag (move / corner & edge resize)
+        // Active Lasso Transform gesture (MOVING / SCALING / ROTATING)
+        if (touchMode == TouchMode.LASSO_TRANSFORM) {
+            handleLassoTransformEvent(event)
+            return true
+        }
+
+        // Active AI Note Card handle drag
         if (touchMode == TouchMode.AI_CARD_TRANSFORM) {
             handleAiCardTransformEvent(event)
             return true
         }
-        // Fix 2: Active MathResultObject handle drag (move / corner resize / rotate)
+
+        // Active MathResultObject handle drag
         if (touchMode == TouchMode.LABEL_TRANSFORM) {
             handleLabelTransformEvent(event)
             return true
         }
-        if (actionMasked == MotionEvent.ACTION_DOWN && event.pointerCount == 1 && !isEraserTool(activeBrushPreset.tool)) {
-            if (tryStartSelectedAiCardTransform(event.x, event.y)) {
-                return true
-            }
-            if (tryStartSelectedLabelHandleTransform(event.x, event.y)) {
-                return true
-            }
-        }
 
         // Multi-finger (2+) ALWAYS drives Pinch-Zoom, Pan, 2-finger Undo, 3-finger Redo
+        // AND discards any speculative buffered touch with ZERO dots left behind!
         if (event.pointerCount >= 2 || touchMode == TouchMode.TWO_FINGER_TRANSFORM) {
-            if (touchMode == TouchMode.DRAWING) cancelActiveStroke()
+            if (inputFilter.onMultiTouchStarted() is InputFilterResult.CancelAndDiscard || touchMode == TouchMode.DRAWING) {
+                cancelActiveStrokeOrErase()
+            }
             cancelTapeLongPress()
             handleMultiFingerEvent(event)
             return true
         }
 
-        if (isStylusEvent && activeBrushPreset.tool != BrushTool.HAND_PAN) {
-            viewportController.stopFling()
-            handleDrawingTouchEvent(event, isStylus = true)
-            return true
+        // Priority Hit-Testing on ACTION_DOWN:
+        // 1. Active Lasso Selection handles / interior (handles > rotate > inside > outside deselect)
+        if (actionMasked == MotionEvent.ACTION_DOWN && event.pointerCount == 1) {
+            val isLassoTool = activeBrushPreset.tool == BrushTool.SEMANTIC_LASSO
+            if (lassoController.hasSelection && (isLassoTool || !isEraserTool(activeBrushPreset.tool))) {
+                val (wx, wy) = viewportController.screenToWorld(event.x, event.y)
+                val downRes = lassoController.onActionDown(wx, wy, viewportController.viewport.zoom, density)
+                when (downRes) {
+                    is LassoDownResult.StartedTransform -> {
+                        startLiveLassoTransform()
+                        return true
+                    }
+                    is LassoDownResult.Deselected -> {
+                        renderView.lassoSelectionBounds = null
+                        onLassoSelectionChanged(emptySet(), emptySet(), emptySet())
+                        if (isLassoTool) {
+                            // Confirm & stay IDLE on tap outside (user can tap again to draw a new Lasso loop)
+                            return true
+                        }
+                        // If using a brush/pen, fall through cleanly so user can immediately draw!
+                    }
+                    is LassoDownResult.StartNewLoop -> Unit
+                }
+            }
+
+            if (!isEraserTool(activeBrushPreset.tool) && !isLassoTool) {
+                if (tryStartSelectedAiCardTransform(event.x, event.y)) return true
+                if (tryStartSelectedLabelHandleTransform(event.x, event.y)) return true
+            }
         }
 
         val settings = controller.getSettings()
-        val allowFingerDrawing = settings.fingerInputMode == FingerInputMode.DRAW_WITH_FINGER &&
-            activeBrushPreset.tool != BrushTool.HAND_PAN
-        if (allowFingerDrawing && !isStylusEvent) {
+        val drawWithFingers = settings.fingerInputMode == FingerInputMode.DRAW_WITH_FINGER
+
+        // Layer 1A: Strict TOOL_TYPE gate for drawing pipeline
+        if (isStylusEvent && activeBrushPreset.tool != BrushTool.HAND_PAN) {
             viewportController.stopFling()
-            handleDrawingTouchEvent(event, isStylus = false)
+            handleFilteredDrawingEvent(event, isStylus = true, drawWithFingers = drawWithFingers)
             return true
         }
 
+        if (drawWithFingers && primaryKind == PointerKind.FINGER && activeBrushPreset.tool != BrushTool.HAND_PAN) {
+            // Layer 2: 500ms Stylus Proximity Lockout blocks finger drawing even if drawWithFingers == true!
+            if (inputFilter.isStylusProximityLocked(event.eventTime)) {
+                return true
+            }
+            viewportController.stopFling()
+            handleFilteredDrawingEvent(event, isStylus = false, drawWithFingers = true)
+            return true
+        }
+
+        // Non-drawing finger / Hand tool pan & tap selection
         val allowOneFingerPan = activeBrushPreset.tool == BrushTool.HAND_PAN ||
-            settings.fingerInputMode == FingerInputMode.PAN_CANVAS
+            (primaryKind == PointerKind.FINGER && settings.fingerInputMode == FingerInputMode.PAN_CANVAS)
         if (allowOneFingerPan) {
             handleSinglePointerPanOrObjectTap(event)
             return true
         }
 
-        if (actionMasked == MotionEvent.ACTION_UP) {
+        if (actionMasked == MotionEvent.ACTION_UP && primaryKind == PointerKind.FINGER) {
             findAiCardAtScreen(event.x, event.y)?.let { onAiCardSelected(it.cardId); return true }
             findMathLabelAtScreen(event.x, event.y)?.let { onMathLabelSelected(it.id); return true }
             if (documentMode == DocumentMode.NOTEBOOK) {
@@ -424,7 +587,390 @@ class JetpackInkCanvasView(
         return true
     }
 
-    // --- Bug 5: Interactive AI Note Card Hit-Test, Drag-Move & Corner/Edge Resize ---
+    // =========================================================================
+    // AREA 5: LASSO LIVE 120Hz MATRIX PREVIEW & ATOMIC COMMIT
+    // =========================================================================
+    private fun startLiveLassoTransform() {
+        touchMode = TouchMode.LASSO_TRANSFORM
+        onCanvasDrawTouchStart()
+        val sIds = lassoController.selectedStrokeIds
+        val previewList = ArrayList<VectorStroke>(sIds.size)
+        for (id in sIds) {
+            strokeLookup(id)?.let { previewList.add(it) }
+        }
+        renderView.lassoPreviewStrokes = previewList
+        renderView.lassoExcludedStrokeIds = sIds
+        renderView.lassoLiveTransform = lassoController.liveTransform
+        renderView.lassoIsRotating = lassoController.state == LassoState.ROTATING
+        // Evict ONLY tiles intersecting selected strokes so dry tiles hide them during live Matrix drag
+        lassoController.selectionBounds?.let { bounds ->
+            renderView.invalidateTileBounds(bounds.expandBy(32f), layerId = null)
+        }
+        renderView.invalidate()
+    }
+
+    private fun handleLassoTransformEvent(event: MotionEvent) {
+        val (wx, wy) = viewportController.screenToWorld(event.x, event.y)
+        when (event.actionMasked) {
+            MotionEvent.ACTION_MOVE -> {
+                val pageBounds = if (documentMode == DocumentMode.NOTEBOOK) {
+                    val b = lassoController.selectionBounds
+                    if (b != null) {
+                        NotebookPageLayout.findPageContaining(notebookPages, b.centerX, b.centerY)?.second
+                            ?: NotebookPageLayout.allPageBounds(notebookPages).firstOrNull()?.second
+                    } else null
+                } else null
+                val nextTransform = lassoController.onActionMove(wx, wy, clampPageBounds = pageBounds)
+                renderView.lassoLiveTransform = nextTransform
+                renderView.lassoIsRotating = lassoController.state == LassoState.ROTATING
+                renderView.invalidate()
+            }
+            MotionEvent.ACTION_UP -> {
+                val oldBounds = lassoController.selectionBounds
+                val sIds = lassoController.selectedStrokeIds
+                val lIds = lassoController.selectedLabelIds
+                val aIds = lassoController.selectedAiCardIds
+                val committed = lassoController.onActionUp()
+
+                renderView.lassoExcludedStrokeIds = emptySet()
+                renderView.lassoPreviewStrokes = emptyList()
+                renderView.lassoLiveTransform = LassoTransform.IDENTITY
+                renderView.lassoIsRotating = false
+                renderView.lassoSelectionBounds = lassoController.selectionBounds
+                touchMode = TouchMode.NONE
+                onCanvasDrawTouchEnd()
+
+                if (!committed.isIdentity) {
+                    onLassoTransformCommitted(sIds, lIds, aIds, committed)
+                } else if (oldBounds != null) {
+                    renderView.invalidateTileBounds(oldBounds.expandBy(32f), layerId = null)
+                }
+                renderView.invalidate()
+            }
+            MotionEvent.ACTION_CANCEL -> abortLassoTransform()
+        }
+    }
+
+    private fun abortLassoTransform() {
+        val oldBounds = lassoController.selectionBounds
+        lassoController.onActionUp()
+        renderView.lassoExcludedStrokeIds = emptySet()
+        renderView.lassoPreviewStrokes = emptyList()
+        renderView.lassoLiveTransform = LassoTransform.IDENTITY
+        renderView.lassoIsRotating = false
+        touchMode = TouchMode.NONE
+        if (oldBounds != null) {
+            renderView.invalidateTileBounds(oldBounds.expandBy(32f), layerId = null)
+        }
+        renderView.invalidate()
+    }
+
+    // =========================================================================
+    // AREA 2 + 4A: 4-LAYER FILTERED DRAWING & ERASER PIPELINE (WITH FULL HISTORY)
+    // =========================================================================
+    private fun handleFilteredDrawingEvent(
+        event: MotionEvent,
+        isStylus: Boolean,
+        drawWithFingers: Boolean,
+    ) {
+        val pointerIdx = if (activeStrokePointerId != null) {
+            event.findPointerIndex(activeStrokePointerId!!).takeIf { it >= 0 } ?: event.actionIndex
+        } else {
+            event.actionIndex
+        }
+        val pointerId = event.getPointerId(pointerIdx)
+        val kind = mapMotionToolType(event.getToolType(pointerIdx))
+        val sx = event.getX(pointerIdx)
+        val sy = event.getY(pointerIdx)
+
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+            tapeTapDownX = sx; tapeTapDownY = sy; tapeTapDownMs = event.eventTime; tapeLongPressFired = false
+            if (documentMode == DocumentMode.NOTEBOOK && !isEraserTool(activeBrushPreset.tool)) {
+                findSmartTapeAtScreen(sx, sy)?.let { armTapeLongPress(it, sx, sy) }
+            }
+        } else if (event.actionMasked == MotionEvent.ACTION_MOVE) {
+            if (hypot(sx - tapeTapDownX, sy - tapeTapDownY) > 12f * density) {
+                cancelTapeLongPress()
+            }
+        }
+
+        val isCanceledFlag = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            (event.flags and MotionEvent.FLAG_CANCELED) != 0
+
+        if (isStylus) {
+            val actions = bridge.onTouchEvent(event)
+            if (actions.isNotEmpty()) onPenActions(actions)
+            val touchMajor = event.getTouchMajor(pointerIdx)
+            val touchSize = event.getSize(pointerIdx)
+            // Keep raw pressure from hardware MotionEvent for Layer 4 micro-tap check
+            var histIdx = 0
+            for (action in actions) {
+                when (action) {
+                    is PenAction.StrokeStart -> {
+                        val rawP = event.getPressure(pointerIdx)
+                        dispatchThroughFilter(
+                            FilterTouchSample(
+                                pointerId = pointerId,
+                                pointerKind = kind,
+                                phase = PointerPhase.DOWN,
+                                screenX = action.x,
+                                screenY = action.y,
+                                rawPressure = rawP,
+                                mappedPressure = action.mappedPressure,
+                                tiltRadians = action.tiltRadians,
+                                orientationRadians = action.orientationRadians,
+                                timestampMs = action.timestampMs,
+                                pointerCount = event.pointerCount,
+                                touchMajorPx = touchMajor,
+                                touchSize = touchSize,
+                                isCanceledFlag = isCanceledFlag,
+                            ),
+                            drawWithFingers = drawWithFingers,
+                        )
+                    }
+                    is PenAction.StrokeMove -> {
+                        val rawP = if (histIdx < event.historySize) {
+                            event.getHistoricalPressure(pointerIdx, histIdx++)
+                        } else {
+                            event.getPressure(pointerIdx)
+                        }
+                        dispatchThroughFilter(
+                            FilterTouchSample(
+                                pointerId = pointerId,
+                                pointerKind = kind,
+                                phase = PointerPhase.MOVE,
+                                screenX = action.x,
+                                screenY = action.y,
+                                rawPressure = rawP,
+                                mappedPressure = action.mappedPressure,
+                                tiltRadians = action.tiltRadians,
+                                orientationRadians = action.orientationRadians,
+                                timestampMs = action.timestampMs,
+                                pointerCount = event.pointerCount,
+                                touchMajorPx = touchMajor,
+                                touchSize = touchSize,
+                                isCanceledFlag = isCanceledFlag,
+                                predictedX = action.predictedX,
+                                predictedY = action.predictedY,
+                            ),
+                            drawWithFingers = drawWithFingers,
+                        )
+                    }
+                    is PenAction.StrokeEnd -> {
+                        dispatchThroughFilter(
+                            FilterTouchSample(
+                                pointerId = pointerId,
+                                pointerKind = kind,
+                                phase = PointerPhase.UP,
+                                screenX = action.x,
+                                screenY = action.y,
+                                rawPressure = event.getPressure(pointerIdx),
+                                mappedPressure = controller.mapPressure(event.getPressure(pointerIdx)),
+                                tiltRadians = event.getAxisValue(MotionEvent.AXIS_TILT, pointerIdx),
+                                orientationRadians = event.getOrientation(pointerIdx),
+                                timestampMs = action.timestampMs,
+                                pointerCount = event.pointerCount,
+                                touchMajorPx = touchMajor,
+                                touchSize = touchSize,
+                                isCanceledFlag = isCanceledFlag,
+                            ),
+                            drawWithFingers = drawWithFingers,
+                        )
+                    }
+                    is PenAction.StrokeCancel -> {
+                        inputFilter.resetStrokeState()
+                        cancelActiveStrokeOrErase()
+                        touchMode = TouchMode.NONE
+                    }
+                    else -> Unit
+                }
+            }
+            return
+        }
+
+        // Finger drawing path (ONLY reachable when drawWithFingers == true & outside 500ms stylus lockout)
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                val rawP = event.getPressure(pointerIdx)
+                dispatchThroughFilter(
+                    FilterTouchSample(
+                        pointerId = pointerId,
+                        pointerKind = kind,
+                        phase = PointerPhase.DOWN,
+                        screenX = sx,
+                        screenY = sy,
+                        rawPressure = rawP,
+                        mappedPressure = rawP.takeIf { it > 0.05f } ?: 0.65f,
+                        tiltRadians = event.getAxisValue(MotionEvent.AXIS_TILT, pointerIdx),
+                        orientationRadians = event.getAxisValue(MotionEvent.AXIS_ORIENTATION, pointerIdx),
+                        timestampMs = event.eventTime,
+                        pointerCount = event.pointerCount,
+                        touchMajorPx = event.getTouchMajor(pointerIdx),
+                        touchSize = event.getSize(pointerIdx),
+                        isCanceledFlag = isCanceledFlag,
+                    ),
+                    drawWithFingers = drawWithFingers,
+                )
+            }
+            MotionEvent.ACTION_MOVE -> {
+                // Read ALL historical points BEFORE current point (Area 4A requirement)
+                for (h in 0 until event.historySize) {
+                    val hp = event.getHistoricalPressure(pointerIdx, h)
+                    dispatchThroughFilter(
+                        FilterTouchSample(
+                            pointerId = pointerId,
+                            pointerKind = kind,
+                            phase = PointerPhase.MOVE,
+                            screenX = event.getHistoricalX(pointerIdx, h),
+                            screenY = event.getHistoricalY(pointerIdx, h),
+                            rawPressure = hp,
+                            mappedPressure = hp.takeIf { it > 0.05f } ?: 0.65f,
+                            tiltRadians = event.getHistoricalAxisValue(MotionEvent.AXIS_TILT, pointerIdx, h),
+                            orientationRadians = event.getHistoricalAxisValue(MotionEvent.AXIS_ORIENTATION, pointerIdx, h),
+                            timestampMs = event.getHistoricalEventTime(h),
+                            pointerCount = event.pointerCount,
+                            touchMajorPx = event.getHistoricalTouchMajor(pointerIdx, h),
+                            touchSize = event.getHistoricalSize(pointerIdx, h),
+                            isCanceledFlag = isCanceledFlag,
+                        ),
+                        drawWithFingers = drawWithFingers,
+                    )
+                }
+                val rawP = event.getPressure(pointerIdx)
+                dispatchThroughFilter(
+                    FilterTouchSample(
+                        pointerId = pointerId,
+                        pointerKind = kind,
+                        phase = PointerPhase.MOVE,
+                        screenX = sx,
+                        screenY = sy,
+                        rawPressure = rawP,
+                        mappedPressure = rawP.takeIf { it > 0.05f } ?: 0.65f,
+                        tiltRadians = event.getAxisValue(MotionEvent.AXIS_TILT, pointerIdx),
+                        orientationRadians = event.getAxisValue(MotionEvent.AXIS_ORIENTATION, pointerIdx),
+                        timestampMs = event.eventTime,
+                        pointerCount = event.pointerCount,
+                        touchMajorPx = event.getTouchMajor(pointerIdx),
+                        touchSize = event.getSize(pointerIdx),
+                        isCanceledFlag = isCanceledFlag,
+                    ),
+                    drawWithFingers = drawWithFingers,
+                )
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
+                val rawP = event.getPressure(pointerIdx)
+                dispatchThroughFilter(
+                    FilterTouchSample(
+                        pointerId = pointerId,
+                        pointerKind = kind,
+                        phase = PointerPhase.UP,
+                        screenX = sx,
+                        screenY = sy,
+                        rawPressure = rawP,
+                        mappedPressure = rawP.takeIf { it > 0.05f } ?: 0.65f,
+                        tiltRadians = event.getAxisValue(MotionEvent.AXIS_TILT, pointerIdx),
+                        orientationRadians = event.getAxisValue(MotionEvent.AXIS_ORIENTATION, pointerIdx),
+                        timestampMs = event.eventTime,
+                        pointerCount = event.pointerCount,
+                        touchMajorPx = event.getTouchMajor(pointerIdx),
+                        touchSize = event.getSize(pointerIdx),
+                        isCanceledFlag = isCanceledFlag,
+                    ),
+                    drawWithFingers = drawWithFingers,
+                )
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                inputFilter.resetStrokeState()
+                cancelActiveStrokeOrErase()
+                touchMode = TouchMode.NONE
+            }
+        }
+    }
+
+    private fun dispatchThroughFilter(sample: FilterTouchSample, drawWithFingers: Boolean) {
+        when (val result = inputFilter.processSample(sample, drawWithFingers)) {
+            InputFilterResult.Rejected -> Unit
+            InputFilterResult.Buffered -> {
+                // While buffered (< 3dp & < 45ms), show ONLY eraser cursor ring if erasing (ZERO stray dots!)
+                if (isEraserTool(activeBrushPreset.tool)) {
+                    val (wx, wy) = viewportController.screenToWorld(sample.screenX, sample.screenY)
+                    renderView.activeEraserWorldPos = wx to wy
+                    renderView.activeEraserWorldRadius = (activeToolConfig.thickness * 0.5f).coerceAtLeast(3f)
+                    renderView.invalidate()
+                }
+            }
+            is InputFilterResult.EmitSamples -> {
+                val samples = result.samples
+                if (samples.isEmpty()) return
+                if (result.isFirstPromotion) {
+                    val first = samples[0]
+                    onDrawStart(
+                        first.pointerId, first.screenX, first.screenY,
+                        first.mappedPressure, first.tiltRadians, first.orientationRadians, first.timestampMs,
+                    )
+                    for (i in 1 until samples.size) {
+                        val s = samples[i]
+                        onDrawMove(
+                            s.screenX, s.screenY, s.mappedPressure,
+                            s.tiltRadians, s.orientationRadians, s.timestampMs,
+                            s.predictedX, s.predictedY,
+                        )
+                    }
+                } else {
+                    for (i in samples.indices) {
+                        val s = samples[i]
+                        onDrawMove(
+                            s.screenX, s.screenY, s.mappedPressure,
+                            s.tiltRadians, s.orientationRadians, s.timestampMs,
+                            s.predictedX, s.predictedY,
+                        )
+                    }
+                }
+            }
+            is InputFilterResult.CommitStroke -> {
+                val trailing = result.trailingSamples
+                if (touchMode != TouchMode.DRAWING && trailing.isNotEmpty()) {
+                    // Intentional stylus dot (e.g. dot on 'i' or period '.') promoted cleanly on UP!
+                    val first = trailing[0]
+                    onDrawStart(
+                        first.pointerId, first.screenX, first.screenY,
+                        first.mappedPressure, first.tiltRadians, first.orientationRadians, first.timestampMs,
+                    )
+                    for (i in 1 until trailing.size) {
+                        val s = trailing[i]
+                        onDrawMove(
+                            s.screenX, s.screenY, s.mappedPressure,
+                            s.tiltRadians, s.orientationRadians, s.timestampMs,
+                            null, null,
+                        )
+                    }
+                } else if (trailing.isNotEmpty()) {
+                    val last = trailing.last()
+                    onDrawMove(
+                        last.screenX, last.screenY, last.mappedPressure,
+                        last.tiltRadians, last.orientationRadians, last.timestampMs,
+                        null, null,
+                    )
+                }
+                val endPt = trailing.lastOrNull() ?: sample
+                onDrawEnd(endPt.screenX, endPt.screenY, endPt.timestampMs)
+            }
+            InputFilterResult.CancelAndDiscard -> {
+                cancelActiveStrokeOrErase()
+                touchMode = TouchMode.NONE
+            }
+        }
+    }
+
+    private fun mapMotionToolType(toolType: Int): PointerKind = when (toolType) {
+        MotionEvent.TOOL_TYPE_STYLUS -> PointerKind.STYLUS
+        MotionEvent.TOOL_TYPE_ERASER -> PointerKind.STYLUS_ERASER
+        MotionEvent.TOOL_TYPE_FINGER -> PointerKind.FINGER
+        MotionEvent.TOOL_TYPE_MOUSE -> PointerKind.MOUSE
+        else -> PointerKind.PALM
+    }
+
+    // --- Interactive AI Note Card Hit-Test, Drag-Move & Corner/Edge Resize ---
     private fun isAiNotesLayerVisible(): Boolean =
         renderView.layers.firstOrNull { it.kind == LayerKind.AI_NOTES }?.visible ?: true
 
@@ -555,7 +1101,7 @@ class JetpackInkCanvasView(
         }
     }
 
-    // --- Fix 2: Interactive MathResultObject Hit-Test & Transform (Move / 4-Corner Resize / Rotate) ---
+    // --- Interactive MathResultObject Hit-Test & Transform ---
     private fun findMathLabelAtScreen(screenX: Float, screenY: Float): CanvasTextLabelEntity? {
         if (canvasTextLabels.isEmpty()) return null
         val (wx, wy) = viewportController.screenToWorld(screenX, screenY)
@@ -570,7 +1116,6 @@ class JetpackInkCanvasView(
         val box = lbl.worldBoundingBox()
         val handleRadius = 22f / viewportController.viewport.zoom.coerceAtLeast(0.2f)
 
-        // Check top rotation handle
         val rotHandleX = box.centerX
         val rotHandleY = box.minY - 30f / viewportController.viewport.zoom.coerceAtLeast(0.2f)
         if (hypot(wx - rotHandleX, wy - rotHandleY) <= handleRadius) {
@@ -582,7 +1127,6 @@ class JetpackInkCanvasView(
             return true
         }
 
-        // Check 4 corner resize handles
         val corners = listOf(
             box.minX to box.minY,
             box.maxX to box.minY,
@@ -598,7 +1142,6 @@ class JetpackInkCanvasView(
             return true
         }
 
-        // Dragging inside the selected bounding box moves the Math result smoothly
         if (box.expandBy(handleRadius * 0.4f).contains(wx, wy)) {
             touchMode = TouchMode.LABEL_TRANSFORM
             activeLabelOp = LabelTransformOp.MOVE
@@ -629,7 +1172,7 @@ class JetpackInkCanvasView(
                     LabelTransformOp.ROTATE -> {
                         val box = snap.worldBoundingBox()
                         var deg = Math.toDegrees(atan2((wy - box.centerY).toDouble(), (wx - box.centerX).toDouble())).toFloat() + 90f
-                        if (abs(deg) <= 6f) deg = 0f // snap to 0°
+                        if (abs(deg) <= 6f) deg = 0f
                         snap.copy(rotationDeg = deg)
                     }
                     LabelTransformOp.NONE -> snap
@@ -663,88 +1206,11 @@ class JetpackInkCanvasView(
         }
     }
 
-    private fun handleDrawingTouchEvent(event: MotionEvent, isStylus: Boolean) {
-        val pointerIdx = if (activeStrokePointerId != null) {
-            event.findPointerIndex(activeStrokePointerId!!).takeIf { it >= 0 } ?: event.actionIndex
-        } else {
-            event.actionIndex
-        }
-        val pointerId = event.getPointerId(pointerIdx)
-        val sx = event.getX(pointerIdx)
-        val sy = event.getY(pointerIdx)
-
-        if (event.actionMasked == MotionEvent.ACTION_DOWN) {
-            tapeTapDownX = sx; tapeTapDownY = sy; tapeTapDownMs = event.eventTime; tapeLongPressFired = false
-            if (documentMode == DocumentMode.NOTEBOOK && !isEraserTool(activeBrushPreset.tool)) {
-                findSmartTapeAtScreen(sx, sy)?.let { armTapeLongPress(it, sx, sy) }
-            }
-        } else if (event.actionMasked == MotionEvent.ACTION_MOVE) {
-            if (hypot(sx - tapeTapDownX, sy - tapeTapDownY) > 12f * resources.displayMetrics.density) {
-                cancelTapeLongPress()
-            }
-        }
-
-        if (isStylus) {
-            val actions = bridge.onTouchEvent(event)
-            if (actions.isNotEmpty()) onPenActions(actions)
-            for (action in actions) {
-                when (action) {
-                    is PenAction.StrokeStart -> onDrawStart(pointerId, action.x, action.y, action.mappedPressure, action.tiltRadians, action.orientationRadians, action.timestampMs)
-                    is PenAction.StrokeMove -> onDrawMove(action.x, action.y, action.mappedPressure, action.tiltRadians, action.orientationRadians, action.timestampMs, action.predictedX, action.predictedY)
-                    is PenAction.StrokeEnd -> onDrawEnd(action.x, action.y, action.timestampMs)
-                    is PenAction.StrokeCancel -> { cancelActiveStroke(); touchMode = TouchMode.NONE }
-                    else -> Unit
-                }
-            }
-            return
-        }
-
-        when (event.actionMasked) {
-            MotionEvent.ACTION_DOWN -> onDrawStart(
-                pointerId,
-                sx,
-                sy,
-                event.getPressure(pointerIdx).takeIf { it > 0.05f } ?: 0.65f,
-                event.getAxisValue(MotionEvent.AXIS_TILT, pointerIdx),
-                event.getAxisValue(MotionEvent.AXIS_ORIENTATION, pointerIdx),
-                event.eventTime,
-            )
-            MotionEvent.ACTION_MOVE -> if (activeStrokePointerId == pointerId) {
-                for (h in 0 until event.historySize) {
-                    onDrawMove(
-                        event.getHistoricalX(pointerIdx, h),
-                        event.getHistoricalY(pointerIdx, h),
-                        event.getHistoricalPressure(pointerIdx, h).takeIf { it > 0.05f } ?: 0.65f,
-                        event.getHistoricalAxisValue(MotionEvent.AXIS_TILT, pointerIdx, h),
-                        event.getHistoricalAxisValue(MotionEvent.AXIS_ORIENTATION, pointerIdx, h),
-                        event.getHistoricalEventTime(h),
-                        null,
-                        null,
-                    )
-                }
-                onDrawMove(
-                    sx,
-                    sy,
-                    event.getPressure(pointerIdx).takeIf { it > 0.05f } ?: 0.65f,
-                    event.getAxisValue(MotionEvent.AXIS_TILT, pointerIdx),
-                    event.getAxisValue(MotionEvent.AXIS_ORIENTATION, pointerIdx),
-                    event.eventTime,
-                    null,
-                    null,
-                )
-            }
-            MotionEvent.ACTION_UP -> if (activeStrokePointerId == pointerId) onDrawEnd(sx, sy, event.eventTime)
-            MotionEvent.ACTION_CANCEL -> { cancelActiveStroke(); touchMode = TouchMode.NONE }
-        }
-    }
-
     private fun onDrawStart(
         pointerId: Int, screenX: Float, screenY: Float, pressure: Float, tilt: Float, rot: Float, timestampMs: Long,
     ) {
-        // Auto-hide any open popovers / drawers & trigger auto-minimise dock immediately when stylus touches canvas
         onCanvasDrawTouchStart()
 
-        // ColorDrop / Flood Fill tool triggers immediately on tap
         if (activeBrushPreset.tool == BrushTool.FLOOD_FILL) {
             val (wx, wy) = viewportController.screenToWorld(screenX, screenY)
             onFloodFillTapped(wx, wy)
@@ -752,7 +1218,7 @@ class JetpackInkCanvasView(
             return
         }
 
-        // Bug 3: Strict NOTEBOOK page boundary check on ACTION_DOWN (SKETCH & DRAWING remain endless)
+        // Strict NOTEBOOK page boundary check on ACTION_DOWN (SKETCH & DRAWING remain endless)
         var pageIdx: Int? = null
         var pageBounds: BoundingBox? = null
         if (documentMode == DocumentMode.NOTEBOOK) {
@@ -765,8 +1231,7 @@ class JetpackInkCanvasView(
                 tool != BrushTool.HAND_PAN
             if (hitPage == null) {
                 if (isInkOrTapeTool) {
-                    // Reject starting ink/tape completely outside any Notebook page (zero wet ink, zero stroke)
-                    cancelActiveStroke()
+                    cancelActiveStrokeOrErase()
                     touchMode = TouchMode.NONE
                     return
                 }
@@ -784,10 +1249,28 @@ class JetpackInkCanvasView(
         renderView.activeWetPageIndex = pageIdx
         activeSnappedShape = null
         activeRawPoints.clear()
-        appendWorldSample(screenX, screenY, pressure, tilt, rot, timestampMs)
+
+        // Area 1: Live Precision / Whole-Stroke Eraser Session
+        if (isEraserTool(activeBrushPreset.tool)) {
+            isLiveErasing = true
+            onEraseSessionStarted()
+            val (wx, wy) = viewportController.screenToWorld(screenX, screenY)
+            lastEraseWorldX = wx
+            lastEraseWorldY = wy
+            performLiveEraseStep(wx, wy)
+            return
+        }
+
+        isLiveErasing = false
+        val firstSample = appendWorldSample(screenX, screenY, pressure, tilt, rot, timestampMs)
         predictedWorldPoint = null
 
-        // Fix 5: Smudge tool samples pigment from the stroke directly underneath start point
+        // Initialize ContinuousArcResampler for smooth gap-free wet ink
+        val radius = (activeToolConfig.thickness * 0.5f).coerceAtLeast(0.8f)
+        val spacing = ContinuousArcResampler.defaultSpacingFactorFor(activeBrushPreset.tool)
+        wetResampler.onDown(firstSample, radius, spacing)
+
+        // Smudge tool samples pigment from the stroke directly underneath start point
         activeSmudgeColorHex = if (activeBrushPreset.tool == BrushTool.SMUDGE_BLEND && activeRawPoints.isNotEmpty()) {
             val p0 = activeRawPoints.first()
             renderView.rTree?.queryPoint(p0.x, p0.y, radius = activeBrushPreset.baseWidth)?.lastOrNull()?.payload?.color
@@ -806,6 +1289,34 @@ class JetpackInkCanvasView(
         screenX: Float, screenY: Float, pressure: Float, tilt: Float, rot: Float, timestampMs: Long, predictedX: Float?, predictedY: Float?,
     ) {
         if (touchMode != TouchMode.DRAWING || activeStrokePointerId == null) return
+
+        // Area 1: Live Precision / Whole-Stroke Eraser drag (subdivide fast drags so nothing is skipped!)
+        if (isLiveErasing) {
+            val (wx, wy) = viewportController.screenToWorld(screenX, screenY)
+            val radius = (activeToolConfig.thickness * 0.5f).coerceAtLeast(3f)
+            if (lastEraseWorldX.isFinite() && lastEraseWorldY.isFinite()) {
+                val dist = hypot(wx - lastEraseWorldX, wy - lastEraseWorldY)
+                val step = (radius * 0.45f).coerceAtLeast(2f)
+                if (dist > step) {
+                    val divs = ceil((dist / step).toDouble()).toInt().coerceIn(1, 32)
+                    for (d in 1..divs) {
+                        val t = d.toFloat() / divs.toFloat()
+                        performLiveEraseStep(
+                            lastEraseWorldX + (wx - lastEraseWorldX) * t,
+                            lastEraseWorldY + (wy - lastEraseWorldY) * t,
+                        )
+                    }
+                } else {
+                    performLiveEraseStep(wx, wy)
+                }
+            } else {
+                performLiveEraseStep(wx, wy)
+            }
+            lastEraseWorldX = wx
+            lastEraseWorldY = wy
+            return
+        }
+
         val liveShape = activeSnappedShape
         if (liveShape != null) {
             val (rawWx, rawWy) = viewportController.screenToWorld(screenX, screenY)
@@ -816,7 +1327,10 @@ class JetpackInkCanvasView(
             return
         }
 
-        appendWorldSample(screenX, screenY, pressure, tilt, rot, timestampMs)
+        val sample = appendWorldSample(screenX, screenY, pressure, tilt, rot, timestampMs)
+        val radius = (activeToolConfig.thickness * 0.5f).coerceAtLeast(0.8f)
+        wetResampler.onMove(sample, radius)
+
         if (activeBrushPreset.tool == BrushTool.LIQUIFY_TOOL && activeRawPoints.size >= 2) {
             val p0 = activeRawPoints[activeRawPoints.size - 2]
             val p1 = activeRawPoints.last()
@@ -835,32 +1349,68 @@ class JetpackInkCanvasView(
         updateLiveWetInkOverlay()
     }
 
+    private fun performLiveEraseStep(worldX: Float, worldY: Float) {
+        val radius = (activeToolConfig.thickness * 0.5f).coerceAtLeast(3f)
+        renderView.activeEraserWorldPos = worldX to worldY
+        renderView.activeEraserWorldRadius = radius
+
+        // In DRAWING mode, also punch directly into raster tiles with DstOut / CLEAR!
+        if (documentMode == DocumentMode.DRAWING &&
+            (activeBrushPreset.tool == BrushTool.ERASER_PARTIAL || activeBrushPreset.tool == BrushTool.KNEADED_ERASER)
+        ) {
+            renderView.eraseRasterTileCircle(
+                layerId = activeLayerId,
+                worldX = worldX,
+                worldY = worldY,
+                radiusWorld = radius,
+                softness = activeToolConfig.params.softness,
+            )
+        }
+
+        val dirtyBounds = onEraseStep(worldX, worldY, radius, activeBrushPreset.tool)
+        if (dirtyBounds != null) {
+            renderView.invalidateTileBounds(dirtyBounds, layerId = null)
+        }
+        renderView.invalidate()
+    }
+
     private fun onDrawEnd(screenX: Float, screenY: Float, timestampMs: Long) {
+        if (isLiveErasing) {
+            isLiveErasing = false
+            lastEraseWorldX = Float.NaN
+            lastEraseWorldY = Float.NaN
+            renderView.activeEraserWorldPos = null
+            activeStrokePointerId = null
+            touchMode = TouchMode.NONE
+            onEraseSessionCommitted()
+            onCanvasDrawTouchEnd()
+            renderView.invalidate()
+            return
+        }
+
         if (touchMode != TouchMode.DRAWING && activeRawPoints.isEmpty() && activeSnappedShape == null) {
-            cancelActiveStroke()
+            cancelActiveStrokeOrErase()
             touchMode = TouchMode.NONE
             return
         }
         shapeHoldDetector.onUpOrCancel()
         cancelTapeLongPress()
         if (tapeLongPressFired) {
-            cancelActiveStroke(); touchMode = TouchMode.NONE; return
+            cancelActiveStrokeOrErase(); touchMode = TouchMode.NONE; return
         }
 
         val dragDist = hypot(screenX - tapeTapDownX, screenY - tapeTapDownY)
         val elapsed = timestampMs - tapeTapDownMs
-        if (!isEraserTool(activeBrushPreset.tool) && dragDist < 14f * resources.displayMetrics.density && elapsed < 380L) {
-            // Bug 5: Short tap directly on an AI Note Card selects it cleanly
+        if (!isEraserTool(activeBrushPreset.tool) && dragDist < 14f * density && elapsed < 380L) {
             val hitAi = findAiCardAtScreen(screenX, screenY)
             if (hitAi != null) {
-                cancelActiveStroke(); touchMode = TouchMode.NONE
+                cancelActiveStrokeOrErase(); touchMode = TouchMode.NONE
                 onAiCardSelected(hitAi.cardId)
                 return
             }
-            // Fix 2: Tap on a MathResultObject selects it (for Text / Lasso / tap)
             if (activeBrushPreset.tool == BrushTool.TEXT_TOOL || activeBrushPreset.tool == BrushTool.SEMANTIC_LASSO) {
                 val hitLabel = findMathLabelAtScreen(screenX, screenY)
-                cancelActiveStroke(); touchMode = TouchMode.NONE
+                cancelActiveStrokeOrErase(); touchMode = TouchMode.NONE
                 onAiCardSelected(null)
                 if (hitLabel != null) {
                     onMathLabelSelected(hitLabel.id)
@@ -875,13 +1425,14 @@ class JetpackInkCanvasView(
             }
             if (documentMode == DocumentMode.NOTEBOOK) {
                 findSmartTapeAtScreen(screenX, screenY)?.let { tape ->
-                    cancelActiveStroke(); touchMode = TouchMode.NONE
+                    cancelActiveStrokeOrErase(); touchMode = TouchMode.NONE
                     onSmartTapeTapped(tape)
                     return
                 }
             }
         }
 
+        wetResampler.onUp()
         commitActiveVectorStroke()
         touchMode = TouchMode.NONE
         onCanvasDrawTouchEnd()
@@ -890,8 +1441,8 @@ class JetpackInkCanvasView(
     private fun triggerLiveShapeSnap() {
         if (!shapeSnapEnabled || activeRawPoints.size < 8) return
         val zoom = viewportController.viewport.zoom.coerceAtLeast(0.08f)
-        val minArcWorld = (24f * resources.displayMetrics.density) / zoom
-        val closeFloorWorld = (40f * resources.displayMetrics.density) / zoom
+        val minArcWorld = (24f * density) / zoom
+        val closeFloorWorld = (40f * density) / zoom
         val classified = ShapeSnapClassifier.classify(activeRawPoints, minArcWorld, closeFloorWorld) ?: return
 
         activeSnappedShape = clampShapeIfNotebook(classified)
@@ -943,7 +1494,7 @@ class JetpackInkCanvasView(
             }
             MotionEvent.ACTION_MOVE -> {
                 if (touchMode == TouchMode.ONE_FINGER_PAN) {
-                    if (hypot(event.x - oneFingerStartX, event.y - oneFingerStartY) > 12f * resources.displayMetrics.density) {
+                    if (hypot(event.x - oneFingerStartX, event.y - oneFingerStartY) > 12f * density) {
                         cancelTapeLongPress()
                     }
                     val dx = event.x - lastPanX; val dy = event.y - lastPanY
@@ -958,8 +1509,7 @@ class JetpackInkCanvasView(
                 if (touchMode == TouchMode.ONE_FINGER_PAN && !tapeLongPressFired) {
                     val totalMove = hypot(event.x - oneFingerStartX, event.y - oneFingerStartY)
                     val elapsed = event.eventTime - oneFingerDownMs
-                    if (totalMove < 14f * resources.displayMetrics.density && elapsed < 380L) {
-                        // Bug 5: Short finger/Hand tap on AI Note Card selects it; tap outside deselects!
+                    if (totalMove < 14f * density && elapsed < 380L) {
                         val hitAi = findAiCardAtScreen(event.x, event.y)
                         if (hitAi != null) {
                             onMathLabelSelected(null)
@@ -968,7 +1518,6 @@ class JetpackInkCanvasView(
                         } else if (selectedAiCardId != null) {
                             onAiCardSelected(null)
                         }
-                        // Fix 2: Short finger tap on MathResultObject selects it; tap outside deselects!
                         val hitLabel = findMathLabelAtScreen(event.x, event.y)
                         if (hitLabel != null) {
                             onMathLabelSelected(hitLabel.id)
@@ -1000,7 +1549,7 @@ class JetpackInkCanvasView(
         cancelTapeLongPress()
         val r = Runnable {
             tapeLongPressFired = true
-            cancelActiveStroke()
+            cancelActiveStrokeOrErase()
             performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
             onSmartTapeLongPressed(tape, screenX, screenY)
         }
@@ -1061,7 +1610,7 @@ class JetpackInkCanvasView(
             MotionEvent.ACTION_POINTER_UP -> if (count - 1 >= 2) captureTwoFingerBaseline(event)
             MotionEvent.ACTION_UP -> {
                 val elapsed = event.eventTime - multiTapDownMs
-                val tapSlopPx = 28f * resources.displayMetrics.density
+                val tapSlopPx = 28f * density
                 if (multiTapTotalMovementPx <= tapSlopPx && elapsed <= FocusPenInputController.MULTI_FINGER_TAP_MAX_DURATION_MS) {
                     when (multiTapMaxPointers) {
                         2 -> onPenActions(listOf(PenAction.UndoRequested))
@@ -1098,7 +1647,7 @@ class JetpackInkCanvasView(
 
     private fun appendWorldSample(
         screenX: Float, screenY: Float, pressure: Float, tilt: Float, rot: Float, timestampMs: Long,
-    ) {
+    ): StrokePoint {
         var (rawWx, rawWy) = if (rulerState.visible && activeRawPoints.isNotEmpty()) {
             val start = activeRawPoints.first()
             val (sx0, sy0) = viewportController.worldToScreen(start.x, start.y)
@@ -1107,7 +1656,6 @@ class JetpackInkCanvasView(
         } else {
             viewportController.screenToWorld(screenX, screenY)
         }
-        // CAD-Lite Snap & Compass Arc projection (Sketch & Drawing modes)
         if (documentMode != DocumentMode.NOTEBOOK &&
             (precisionGuides.compassVisible || precisionGuides.orthoLockEnabled ||
                 precisionGuides.isometric30LockEnabled || precisionGuides.gridSnapEnabled ||
@@ -1125,13 +1673,30 @@ class JetpackInkCanvasView(
             rawWy = snapped.second
         }
         val (wx, wy) = clampIfNotebook(rawWx, rawWy)
-        activeRawPoints += StrokePoint(wx, wy, pressure, tilt, rot, (timestampMs - activeStrokeStartMs).coerceAtLeast(0L))
+        val sp = StrokePoint(wx, wy, pressure, tilt, rot, (timestampMs - activeStrokeStartMs).coerceAtLeast(0L))
+        activeRawPoints += sp
+        return sp
     }
 
     private fun updateLiveWetInkOverlay() {
         val snapped = activeSnappedShape
-        renderView.activeWetPoints = snapped?.snappedPoints ?: activeRawPoints.toList()
-        renderView.activeWetPredicted = if (snapped != null) null else predictedWorldPoint
+        if (activeBrushPreset.tool == BrushTool.SEMANTIC_LASSO) {
+            renderView.activeLassoLoopPoints = activeRawPoints.toList()
+            renderView.activeWetPoints = emptyList()
+            renderView.invalidate()
+            return
+        }
+        renderView.activeLassoLoopPoints = emptyList()
+        if (snapped != null) {
+            renderView.activeWetPoints = snapped.snappedPoints
+            renderView.activeWetAlreadyResampled = false
+            renderView.activeWetPredicted = null
+        } else {
+            val resampledLive = wetResampler.getPointsWithLiveTail()
+            renderView.activeWetPoints = if (resampledLive.isNotEmpty()) resampledLive else activeRawPoints.toList()
+            renderView.activeWetAlreadyResampled = resampledLive.size >= 2
+            renderView.activeWetPredicted = predictedWorldPoint
+        }
         renderView.activeWetBrush = activeBrushPreset
         renderView.activeWetBrushParams = activeToolConfig.params
         renderView.activeWetColor = activeSmudgeColorHex
@@ -1140,8 +1705,16 @@ class JetpackInkCanvasView(
         renderView.invalidate()
     }
 
-    private fun cancelActiveStroke() {
+    private fun cancelActiveStrokeOrErase() {
+        if (isLiveErasing) {
+            isLiveErasing = false
+            lastEraseWorldX = Float.NaN
+            lastEraseWorldY = Float.NaN
+            renderView.activeEraserWorldPos = null
+            onEraseSessionCanceled()
+        }
         shapeHoldDetector.onUpOrCancel()
+        wetResampler.reset()
         activeStrokePointerId = null
         activeStrokePageIndex = null
         activeStrokePageBounds = null
@@ -1150,9 +1723,11 @@ class JetpackInkCanvasView(
         activeRawPoints.clear()
         predictedWorldPoint = null
         renderView.activeWetPoints = emptyList()
+        renderView.activeWetAlreadyResampled = false
         renderView.activeWetPredicted = null
         renderView.activeWetPageIndex = null
         renderView.activeWetShapeType = ShapeType.FREEHAND
+        renderView.activeLassoLoopPoints = emptyList()
         renderView.invalidate()
     }
 
@@ -1173,62 +1748,74 @@ class JetpackInkCanvasView(
     private fun commitActiveVectorStroke() {
         val snapped = activeSnappedShape
         if (snapped == null && activeRawPoints.isEmpty()) {
-            cancelActiveStroke(); return
+            cancelActiveStrokeOrErase(); return
         }
 
-        // Semantic Lasso selects strokes, MathResultObjects AND AI Note Cards!
+        // Area 5: Polygon-based (>40% points inside) Lasso selection!
         if (activeBrushPreset.tool == BrushTool.SEMANTIC_LASSO) {
-            val lassoBox = BoundingBox.fromPoints(activeRawPoints)
-            val hitStrokes = renderView.rTree?.query(lassoBox)?.map { it.id }?.toSet() ?: emptySet()
-            val hitLabels = canvasTextLabels.filter { it.worldBoundingBox().intersects(lassoBox) }.map { it.id }.toSet()
-            val hitAiCards = visibleAiCards().filter { it.worldBoundingBox().intersects(lassoBox) }.map { it.cardId }.toSet()
-            cancelActiveStroke()
+            val lassoPoly = activeRawPoints.toList()
+            val lassoBox = BoundingBox.fromPoints(lassoPoly)
+            val candidates = renderView.rTree?.query(lassoBox) ?: emptyList()
+            val hitStrokes = candidates
+                .filter { entry ->
+                    if (lassoPoly.size >= 3) {
+                        LassoSelectionController.isStrokeInsideLassoPolygon(entry.payload, lassoPoly)
+                    } else {
+                        entry.bounds.intersects(lassoBox)
+                    }
+                }
+                .map { it.id }
+                .toSet()
+            val hitLabels = canvasTextLabels
+                .filter { lbl ->
+                    if (lassoPoly.size >= 3) {
+                        LassoSelectionController.isBoxInsideLassoPolygon(lbl.worldBoundingBox(), lassoPoly)
+                    } else {
+                        lbl.worldBoundingBox().intersects(lassoBox)
+                    }
+                }
+                .map { it.id }
+                .toSet()
+            val hitAiCards = visibleAiCards()
+                .filter { card ->
+                    if (lassoPoly.size >= 3) {
+                        LassoSelectionController.isBoxInsideLassoPolygon(card.worldBoundingBox(), lassoPoly)
+                    } else {
+                        card.worldBoundingBox().intersects(lassoBox)
+                    }
+                }
+                .map { it.cardId }
+                .toSet()
+
+            cancelActiveStrokeOrErase()
             onLassoSelectionChanged(hitStrokes, hitLabels, hitAiCards)
             return
         }
 
         if (activeBrushPreset.tool == BrushTool.SMART_TAPE) {
             val box = BoundingBox.fromPoints(activeRawPoints)
-            cancelActiveStroke()
+            cancelActiveStrokeOrErase()
             if (documentMode == DocumentMode.NOTEBOOK && (box.width >= 10f || box.height >= 10f)) {
                 onSmartTapeCreated(box.expandBy(10f))
             }
             return
         }
 
-        // Eraser deletes touched Smart Tapes, MathResultObjects AND AI Note Cards!
-        if (isEraserTool(activeBrushPreset.tool)) {
-            val eraseBox = BoundingBox.fromPoints(activeRawPoints).expandBy(activeBrushPreset.baseWidth)
-            if (documentMode == DocumentMode.NOTEBOOK) {
-                for (tape in smartTapes) {
-                    if (tape.bbox.intersects(eraseBox)) onSmartTapeDeletedByEraser(tape.tapeId)
-                }
-            }
-            for (lbl in canvasTextLabels) {
-                if (lbl.worldBoundingBox().intersects(eraseBox)) onMathLabelDeletedByEraser(lbl.id)
-            }
-            for (card in visibleAiCards()) {
-                if (card.worldBoundingBox().intersects(eraseBox)) onAiCardDeletedByEraser(card.cardId)
-            }
-        }
-
         val shapeType = snapped?.kind?.toShapeType() ?: ShapeType.FREEHAND
-        // Fix 3: NEVER run freehand stabilizer/smoother on snapped vector shapes/polygons!
+        // Preserved: NEVER run freehand stabilizer/smoother on snapped sharp polygons!
         var finalPoints = snapped?.snappedPoints
             ?: BrushEngine.stabilizeStroke(activeRawPoints, activeBrushPreset.stabilizerStrength)
 
-        // Fix 4: Strict Scribble-to-Erase ONLY in NOTEBOOK + ONLY if explicitly enabled + ONLY on writing pens!
-        val isWritingPen = activeBrushPreset.tool in setOf(
-            BrushTool.FOUNTAIN_PEN,
-            BrushTool.BALLPOINT_PEN,
-            BrushTool.TECHNICAL_PEN,
-        )
+        // Preserved: Strict Scribble-to-Erase ONLY in NOTEBOOK + ONLY if explicitly enabled + ONLY on writing pens
+        val isWritingPen = activeBrushPreset.tool == BrushTool.FOUNTAIN_PEN ||
+            activeBrushPreset.tool == BrushTool.BALLPOINT_PEN ||
+            activeBrushPreset.tool == BrushTool.TECHNICAL_PEN
         if (snapped == null &&
             scribbleToEraseEnabled &&
             documentMode == DocumentMode.NOTEBOOK &&
             isWritingPen
         ) {
-            val maxHWorld = (45f * resources.displayMetrics.density) / viewportController.viewport.zoom.coerceAtLeast(0.5f)
+            val maxHWorld = (45f * density) / viewportController.viewport.zoom.coerceAtLeast(0.5f)
             if (ShapeSnapRecognizer.isScribbleToErase(finalPoints, maxDurationMs = 600L, maxHeightWorld = maxHWorld)) {
                 val scribbleBox = BoundingBox.fromPoints(finalPoints)
                 val eraseStroke = VectorStroke(
@@ -1241,7 +1828,7 @@ class JetpackInkCanvasView(
                     bbox = scribbleBox,
                     points = finalPoints,
                 )
-                cancelActiveStroke()
+                cancelActiveStrokeOrErase()
                 bridge.triggerHaptic(HapticCue.TOOL_TOGGLE)
                 onStrokeCommitted(eraseStroke)
                 return
@@ -1252,7 +1839,7 @@ class JetpackInkCanvasView(
             if (activeBrushPreset.tool == BrushTool.LIQUIFY_TOOL) {
                 renderView.clearPathCache()
             }
-            cancelActiveStroke()
+            cancelActiveStrokeOrErase()
             return
         }
 
@@ -1285,7 +1872,7 @@ class JetpackInkCanvasView(
                 shapeType = ShapeType.FREEHAND,
                 brushParams = activeToolConfig.params.copy(softness = 0.92f, flow = 0.55f, spacing = 0.14f),
             )
-            cancelActiveStroke()
+            cancelActiveStrokeOrErase()
             onStrokeCommitted(gradStroke)
             return
         }
@@ -1323,7 +1910,7 @@ class JetpackInkCanvasView(
             shapeType = shapeType,
             brushParams = activeToolConfig.params,
         )
-        cancelActiveStroke()
+        cancelActiveStrokeOrErase()
         onStrokeCommitted(stroke)
     }
 
@@ -1339,13 +1926,18 @@ class JetpackInkCanvasView(
     }
 
     override fun onHoverEvent(event: MotionEvent): Boolean {
+        val idx = event.actionIndex
+        val kind = mapMotionToolType(event.getToolType(idx))
+        if (kind == PointerKind.STYLUS || kind == PointerKind.STYLUS_ERASER) {
+            // Layer 2: Record stylus hover activity for 500ms Stylus Proximity Lockout!
+            inputFilter.recordStylusActivity(event.eventTime)
+        }
         val actions = bridge.onHoverEvent(event)
         for (action in actions) {
             if (action is PenAction.HoverUpdated) {
-                renderView.hoverCursor = action.cursor.copy(
-                    brushPreviewRadiusPx = (activeBrushPreset.baseWidth * viewportController.viewport.zoom * 0.5f)
-                        .coerceAtLeast(3f),
-                )
+                val radiusPx = (activeToolConfig.thickness * viewportController.viewport.zoom * 0.5f).coerceAtLeast(3f)
+                renderView.hoverCursor = action.cursor.copy(brushPreviewRadiusPx = radiusPx)
+                renderView.hoverIsEraser = isEraserTool(activeBrushPreset.tool)
                 renderView.invalidate()
             }
         }
@@ -1375,21 +1967,28 @@ class JetpackInkCanvasView(
 }
 
 /**
- * Zero-Allocation Hardware-Accelerated Renderer:
- * - Fix 1: Single-draw-call GPU AGSL RuntimeShader endless grid + cached stroke Paths + FPS/Frame-ms profiler
- * - Fix 2: Transform Bounding Box + 4 corner resize handles + top rotate handle for selected MathResultObject
- * - Fix 3: Dedicated sharp Miter Paint (Paint.Join.MITER, miter=10f, Paint.Cap.SQUARE) for polygons
+ * Zero-Allocation Hardware-Accelerated Tiled Renderer:
+ * - Single-draw-call GPU AGSL RuntimeShader endless grid
+ * - 512x512 TiledCanvasCache (Dry Ink) + Live Wet Ink split -> O(1) steady-state frame time < 8ms!
+ * - Interactive Lasso Bounding Box + 4 corner + 4 edge + top rotate handle + 120Hz Matrix transform preview
+ * - Adaptive outline Eraser Cursor Ring under stylus tip
+ * - Strict Notebook per-page clipRect + MathResultObject & AI Note Card handles preserved
  */
 private class UnifiedCanvasRenderView(
     context: Context,
+    private val density: Float,
     private val onPerfMetrics: (CanvasPerfMetrics) -> Unit,
 ) : View(context) {
-    // Fix 1 + Pro Studio: Compiled ONCE outside onDraw!
     private val gpuGridShader = EndlessGridShaderRenderer()
     private val proRenderer = ProStrokeRenderer()
+    private val tiledCache = TiledCanvasCache(proRenderer)
+
+    // Pre-allocated scratch geometry & Paints (ZERO allocations inside onDraw!)
     private val reusableRect = RectF()
+    private val contentRect = RectF()
     private val frenchCurvePath = Path()
-    private val layerSavePaint = Paint()
+    private val lassoLoopPath = Path()
+    private val lassoMatrix = Matrix()
     private val guideOverlayPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         color = 0x9938BDF8.toInt()
@@ -1402,8 +2001,6 @@ private class UnifiedCanvasRenderView(
         strokeWidth = 1.8f
         pathEffect = DashPathEffect(floatArrayOf(12f, 8f), 0f)
     }
-
-    // Pre-allocated Paints (ZERO allocations inside onDraw!)
     private val gridPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val pageFillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val pageMarginPaint = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -1445,7 +2042,24 @@ private class UnifiedCanvasRenderView(
     private val lassoBoxPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         color = 0xFF8B5CF6.toInt()
-        pathEffect = DashPathEffect(floatArrayOf(10f, 8f), 0f)
+        pathEffect = DashPathEffect(floatArrayOf(10f, 7f), 0f)
+    }
+    private val lassoHandleStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = 0xFF8B5CF6.toInt()
+    }
+    private val lassoAngleTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0xFFFFFFFF.toInt()
+        textAlign = Paint.Align.CENTER
+        isFakeBoldText = true
+    }
+    private val eraserOutlineDarkPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = 0x88000000.toInt()
+    }
+    private val eraserOutlineLightPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = 0xE6F8FAFC.toInt()
     }
     private val hoverPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
@@ -1457,29 +2071,56 @@ private class UnifiedCanvasRenderView(
         strokeWidth = 3f
     }
 
+    // Pre-allocated handle coordinates buffers (zero arrayOf allocations in onDraw)
+    private val aiHandleXs = FloatArray(6)
+    private val aiHandleYs = FloatArray(6)
+    private val lassoCornerXs = FloatArray(4)
+    private val lassoCornerYs = FloatArray(4)
+    private val lassoEdgeXs = FloatArray(4)
+    private val lassoEdgeYs = FloatArray(4)
+
     var viewport: CameraViewport = CameraViewport()
     var rotationDegrees: Float = 0f
     var documentMode: DocumentMode = DocumentMode.SKETCH
     var notebookPages: List<NotebookPage> = emptyList()
     var layers: List<CanvasLayer> = emptyList()
+        private set
+    private var sortedLayers: List<CanvasLayer> = emptyList()
     var rTree: SpatialRTree<VectorStroke>? = null
     var gridConfig: GridConfig = GridConfig()
     var rulerState: RulerState = RulerState()
     var symmetryConfig: SymmetryConfig = SymmetryConfig()
     var precisionGuides: PrecisionGuidesState = PrecisionGuidesState()
     var hoverCursor: HoverCursorState = HoverCursorState()
+    var hoverIsEraser: Boolean = false
     var isDarkMode: Boolean = true
     var trackPerfHud: Boolean = false
 
+    // Wet ink state
     var activeWetPoints: List<StrokePoint> = emptyList()
+    var activeWetAlreadyResampled: Boolean = false
     var activeWetPredicted: Pair<Float, Float>? = null
     var activeWetPageIndex: Int? = null
     var activeWetBrush: BrushPreset = BrushEngine.defaultPreset(BrushTool.TECHNICAL_PEN)
     var activeWetBrushParams: StrokeBrushParams = ProBrushEngine.defaultToolConfig(BrushTool.TECHNICAL_PEN).params
     var activeWetColor: String = "#F8FAFCFF"
     var activeWetShapeType: ShapeType = ShapeType.FREEHAND
+
+    // Active eraser visual cursor state
+    var activeEraserWorldPos: Pair<Float, Float>? = null
+    var activeEraserWorldRadius: Float = 12f
+
+    // Lasso live preview & selection box state
+    var activeLassoLoopPoints: List<StrokePoint> = emptyList()
+    var lassoSelectionBounds: BoundingBox? = null
+    var lassoLiveTransform: LassoTransform = LassoTransform.IDENTITY
+    var lassoIsRotating: Boolean = false
+    var lassoExcludedStrokeIds: Set<String> = emptySet()
+    var lassoPreviewStrokes: List<VectorStroke> = emptyList()
+
     var selectedStrokeIds: Set<String> = emptySet()
     var selectedMathLabelId: String? = null
+    var selectedMathLabelIds: Set<String> = emptySet()
     var selectedAiCardId: String? = null
     var selectedAiCardIds: Set<String> = emptySet()
     var smartTapes: List<SmartTapeBlock> = emptyList()
@@ -1490,8 +2131,43 @@ private class UnifiedCanvasRenderView(
     private var lastFrameStartNanos: Long = 0L
     private var lastPerfEmitMs: Long = 0L
 
+    fun updateLayers(nextLayers: List<CanvasLayer>) {
+        layers = nextLayers
+        sortedLayers = nextLayers.sortedBy { it.order }
+    }
+
     fun clearPathCache() {
         proRenderer.clearCache()
+    }
+
+    fun invalidateTileCacheAll() {
+        tiledCache.invalidateAll()
+        proRenderer.clearCache()
+    }
+
+    fun invalidateTileBounds(bounds: BoundingBox, layerId: String?) {
+        tiledCache.invalidateBounds(bounds, layerId)
+    }
+
+    fun commitStrokesIncremental(strokes: List<VectorStroke>) {
+        for (i in strokes.indices) {
+            tiledCache.commitStrokeIncremental(
+                stroke = strokes[i],
+                isDarkCanvas = isDarkMode,
+                measurementUnit = precisionGuides.measurementUnit,
+                scaleFactor = precisionGuides.scaleFactor,
+            )
+        }
+    }
+
+    fun eraseRasterTileCircle(
+        layerId: String,
+        worldX: Float,
+        worldY: Float,
+        radiusWorld: Float,
+        softness: Float,
+    ) {
+        tiledCache.eraseRasterCircle(layerId, worldX, worldY, radiusWorld, softness)
     }
 
     fun loadPdfFirstPage(filePath: String?) {
@@ -1516,7 +2192,7 @@ private class UnifiedCanvasRenderView(
         canvas.drawColor(if (isDarkMode) 0xFF0D0E12.toInt() else 0xFFE2E8F0.toInt())
         drawCalls++
 
-        // Fix 1: Endless Canvas GPU AGSL RuntimeShader rendered in 1 draw call BEFORE camera matrix!
+        // Endless Canvas GPU AGSL RuntimeShader rendered in 1 draw call BEFORE camera matrix
         var gpuGridDrawn = false
         if (documentMode != DocumentMode.NOTEBOOK && rotationDegrees == 0f) {
             gpuGridDrawn = gpuGridShader.drawGpuGrid(
@@ -1533,20 +2209,24 @@ private class UnifiedCanvasRenderView(
         canvas.scale(safeZoom, safeZoom)
 
         val tree = rTree
-        val aiLayerVisible = layers.firstOrNull { it.kind == LayerKind.AI_NOTES }?.visible ?: true
+        var aiLayerVisible = true
+        for (i in sortedLayers.indices) {
+            if (sortedLayers[i].kind == LayerKind.AI_NOTES) {
+                aiLayerVisible = sortedLayers[i].visible
+                break
+            }
+        }
 
         if (documentMode == DocumentMode.NOTEBOOK) {
-            // Bug 3: Strict per-page rendering & clipRect in NOTEBOOK mode (dry ink, wet ink, labels, tapes, AI cards)
+            // Strict per-page rendering & clipRect in NOTEBOOK mode using O(1) TiledCanvasCache!
             val pageEntries = NotebookPageLayout.allPageBounds(notebookPages)
-            val visibleStrokes = tree?.query(visibleWorld)?.map { it.payload } ?: emptyList()
-            val sortedLayers = layers.sortedBy { it.order }
-
             pageFillPaint.color = if (isDarkMode) 0xFF161822.toInt() else 0xFFFFFFFF.toInt()
             pageMarginPaint.color = if (isDarkMode) 0xFF1D2030.toInt() else 0xFFF1F5F9.toInt()
             pageBorderPaint.color = if (isDarkMode) 0x338B5CF6 else 0x33334155
             pageBorderPaint.strokeWidth = 1.5f / safeZoom.coerceAtLeast(0.25f)
 
-            for ((page, bounds) in pageEntries) {
+            for (pIdx in pageEntries.indices) {
+                val (page, bounds) = pageEntries[pIdx]
                 if (!bounds.intersects(visibleWorld)) continue
                 val leftExpand = page.widthPt * page.marginLeftRatio
                 val rightExpand = page.widthPt * page.marginRightRatio
@@ -1554,7 +2234,7 @@ private class UnifiedCanvasRenderView(
 
                 canvas.drawRoundRect(reusableRect, 8f, 8f, pageFillPaint); drawCalls++
                 if (page.pageIndex == 0 && pdfFirstPageBitmap != null) {
-                    val contentRect = RectF(bounds.minX + leftExpand, bounds.minY, bounds.maxX - rightExpand, bounds.maxY)
+                    contentRect.set(bounds.minX + leftExpand, bounds.minY, bounds.maxX - rightExpand, bounds.maxY)
                     canvas.drawBitmap(pdfFirstPageBitmap!!, null, contentRect, null); drawCalls++
                 }
                 if (leftExpand > 0f) {
@@ -1565,24 +2245,37 @@ private class UnifiedCanvasRenderView(
                 }
                 drawCalls += drawPageTemplate(canvas, reusableRect, page.template, safeZoom)
 
-                // Guaranteed visual clip strictly to pageRect so even thick brush strokes NEVER bleed outside the page!
                 canvas.save()
                 canvas.clipRect(bounds.minX, bounds.minY, bounds.maxX, bounds.maxY)
 
-                val pageStrokesByLayer = visibleStrokes
-                    .filter { it.pageIndex == page.pageIndex || (it.pageIndex == null && it.bbox.intersects(bounds)) }
-                    .groupBy { it.layerId }
-                for (layer in sortedLayers) {
-                    if (!layer.visible) continue
-                    val layerStrokes = pageStrokesByLayer[layer.layerId] ?: continue
-                    drawCalls += drawLayerStrokes(canvas, layer, layerStrokes, safeZoom)
+                // Dry Ink: O(1) tiled bitmap blit per visible layer
+                if (tree != null) {
+                    for (i in sortedLayers.indices) {
+                        val layer = sortedLayers[i]
+                        if (!layer.visible || layer.kind == LayerKind.AI_NOTES) continue
+                        drawCalls += tiledCache.drawLayerVisibleTiles(
+                            canvas = canvas,
+                            layer = layer,
+                            visibleWorld = visibleWorld,
+                            safeZoom = safeZoom,
+                            rTree = tree,
+                            excludedStrokeIds = lassoExcludedStrokeIds,
+                            isDarkCanvas = isDarkMode,
+                            measurementUnit = precisionGuides.measurementUnit,
+                            scaleFactor = precisionGuides.scaleFactor,
+                            pageIndexFilter = page.pageIndex,
+                            pageClipBounds = bounds,
+                        )
+                    }
                 }
 
-                val pageLabels = canvasTextLabels.filter {
-                    it.pageIndex == page.pageIndex || it.worldBoundingBox().intersects(bounds)
+                // Live Lasso Matrix-transformed preview strokes on this page
+                if (lassoPreviewStrokes.isNotEmpty()) {
+                    drawCalls += drawLassoLivePreviewStrokes(canvas, safeZoom)
                 }
-                if (pageLabels.isNotEmpty()) {
-                    drawCalls += drawMathTextLabels(canvas, pageLabels, safeZoom)
+
+                if (canvasTextLabels.isNotEmpty()) {
+                    drawCalls += drawMathTextLabels(canvas, canvasTextLabels, safeZoom, page.pageIndex, bounds)
                 }
 
                 if (activeWetPoints.isNotEmpty() &&
@@ -1591,28 +2284,22 @@ private class UnifiedCanvasRenderView(
                     drawCalls += drawLiveWetInk(canvas, safeZoom)
                 }
 
-                val pageTapes = smartTapes.filter { it.pageIndex == page.pageIndex }
-                if (pageTapes.isNotEmpty()) {
+                if (smartTapes.isNotEmpty()) {
                     tapeBorderPaint.strokeWidth = 2f / safeZoom.coerceAtLeast(0.3f)
-                    for (tape in pageTapes) {
+                    for (i in smartTapes.indices) {
+                        val tape = smartTapes[i]
+                        if (tape.pageIndex != page.pageIndex) continue
                         reusableRect.set(tape.bbox.minX, tape.bbox.minY, tape.bbox.maxX, tape.bbox.maxY)
                         tapeFillPaint.color = if (tape.revealed) 0x1F8B5CF6 else 0xEB8B5CF6.toInt()
-                        canvas.drawRoundRect(reusableRect, 8f, 8f, tapeFillPaint)
-                        drawCalls++
+                        canvas.drawRoundRect(reusableRect, 8f, 8f, tapeFillPaint); drawCalls++
                         if (tape.revealed) {
-                            canvas.drawRoundRect(reusableRect, 8f, 8f, tapeBorderPaint)
-                            drawCalls++
+                            canvas.drawRoundRect(reusableRect, 8f, 8f, tapeBorderPaint); drawCalls++
                         }
                     }
                 }
 
                 if (aiLayerVisible && pinnedAiCards.isNotEmpty()) {
-                    val pageCards = pinnedAiCards.filter {
-                        it.pageIndex == page.pageIndex || it.worldBoundingBox().intersects(bounds)
-                    }
-                    if (pageCards.isNotEmpty()) {
-                        drawCalls += drawPinnedAiCards(canvas, pageCards, safeZoom)
-                    }
+                    drawCalls += drawPinnedAiCards(canvas, pinnedAiCards, safeZoom, page.pageIndex, bounds)
                 }
 
                 canvas.restore()
@@ -1625,45 +2312,63 @@ private class UnifiedCanvasRenderView(
                 drawCalls += drawFallbackEndlessGrid(canvas, visibleWorld, safeZoom)
             }
 
+            // Dry Ink: O(1) tiled bitmap blit (~6-12 drawBitmap calls total regardless of stroke count!)
             if (tree != null) {
-                val visibleStrokes = tree.query(visibleWorld).map { it.payload }.groupBy { it.layerId }
-                for (layer in layers.sortedBy { it.order }) {
-                    if (!layer.visible) continue
-                    val layerStrokes = visibleStrokes[layer.layerId] ?: continue
-                    drawCalls += drawLayerStrokes(canvas, layer, layerStrokes, safeZoom)
+                for (i in sortedLayers.indices) {
+                    val layer = sortedLayers[i]
+                    if (!layer.visible || layer.kind == LayerKind.AI_NOTES) continue
+                    drawCalls += tiledCache.drawLayerVisibleTiles(
+                        canvas = canvas,
+                        layer = layer,
+                        visibleWorld = visibleWorld,
+                        safeZoom = safeZoom,
+                        rTree = tree,
+                        excludedStrokeIds = lassoExcludedStrokeIds,
+                        isDarkCanvas = isDarkMode,
+                        measurementUnit = precisionGuides.measurementUnit,
+                        scaleFactor = precisionGuides.scaleFactor,
+                    )
                 }
             }
 
-            // Fix 2: Interactive MathResultObjects + Transform Bounding Box & Handles
-            if (canvasTextLabels.isNotEmpty()) {
-                drawCalls += drawMathTextLabels(canvas, canvasTextLabels, safeZoom)
+            // Live Lasso Matrix-transformed preview strokes
+            if (lassoPreviewStrokes.isNotEmpty()) {
+                drawCalls += drawLassoLivePreviewStrokes(canvas, safeZoom)
             }
 
-            // Live Wet Ink OR Live Snapped Shape
+            if (canvasTextLabels.isNotEmpty()) {
+                drawCalls += drawMathTextLabels(canvas, canvasTextLabels, safeZoom, null, null)
+            }
+
+            // Wet Ink: ONLY the single currently active stroke renders live on top!
             if (activeWetPoints.isNotEmpty()) {
                 drawCalls += drawLiveWetInk(canvas, safeZoom)
             }
 
-            // Bug 5: Interactive Pinned AI Notes cards
             if (aiLayerVisible && pinnedAiCards.isNotEmpty()) {
-                drawCalls += drawPinnedAiCards(canvas, pinnedAiCards, safeZoom)
+                drawCalls += drawPinnedAiCards(canvas, pinnedAiCards, safeZoom, null, null)
             }
 
-            // Pro Studio Guides: Symmetry Axes, Compass Arc, Protractor, French Curve
             drawCalls += drawProStudioGuidesWorld(canvas, visibleWorld, safeZoom)
         }
 
-        // Semantic Lasso selection boxes
-        if (selectedStrokeIds.isNotEmpty() && tree != null) {
-            lassoBoxPaint.strokeWidth = 2f / safeZoom.coerceAtLeast(0.25f)
-            for (entry in tree.query(visibleWorld)) {
-                if (entry.id in selectedStrokeIds) {
-                    val b = entry.bounds.expandBy(6f)
-                    reusableRect.set(b.minX, b.minY, b.maxX, b.maxY)
-                    canvas.drawRoundRect(reusableRect, 6f, 6f, lassoBoxPaint)
-                    drawCalls++
-                }
-            }
+        // Area 5: Live Lasso drawing loop OR interactive 8-handle + rotate selection box
+        if (activeLassoLoopPoints.size >= 2) {
+            drawCalls += drawActiveLassoLoop(canvas, safeZoom)
+        } else if (lassoSelectionBounds != null) {
+            drawCalls += drawInteractiveLassoBox(canvas, lassoSelectionBounds!!, safeZoom)
+        }
+
+        // Area 1: Adaptive Eraser Cursor Ring under stylus tip during active erasing
+        val eraserPos = activeEraserWorldPos
+        if (eraserPos != null) {
+            val invZ = 1f / safeZoom.coerceAtLeast(0.15f)
+            eraserOutlineDarkPaint.strokeWidth = 2.6f * invZ
+            eraserOutlineLightPaint.strokeWidth = 1.6f * invZ
+            eraserOutlineLightPaint.color = if (isDarkMode) 0xE6F8FAFC.toInt() else 0xE6334155.toInt()
+            canvas.drawCircle(eraserPos.first, eraserPos.second, activeEraserWorldRadius, eraserOutlineDarkPaint)
+            canvas.drawCircle(eraserPos.first, eraserPos.second, activeEraserWorldRadius, eraserOutlineLightPaint)
+            drawCalls += 2
         }
 
         canvas.restore()
@@ -1675,10 +2380,18 @@ private class UnifiedCanvasRenderView(
         if (hoverCursor.visible) {
             canvas.save()
             canvas.translate(hoverCursor.x, hoverCursor.y)
-            canvas.rotate(Math.toDegrees(hoverCursor.orientationRadians.toDouble()).toFloat())
             val r = hoverCursor.brushPreviewRadiusPx
-            canvas.drawOval(-r, -r * 0.65f, r, r * 0.65f, hoverPaint)
-            canvas.drawLine(-r - 4f, 0f, r + 4f, 0f, hoverPaint)
+            if (hoverIsEraser) {
+                eraserOutlineDarkPaint.strokeWidth = 2.6f
+                eraserOutlineLightPaint.strokeWidth = 1.6f
+                eraserOutlineLightPaint.color = if (isDarkMode) 0xE6F8FAFC.toInt() else 0xE6334155.toInt()
+                canvas.drawCircle(0f, 0f, r, eraserOutlineDarkPaint)
+                canvas.drawCircle(0f, 0f, r, eraserOutlineLightPaint)
+            } else {
+                canvas.rotate(Math.toDegrees(hoverCursor.orientationRadians.toDouble()).toFloat())
+                canvas.drawOval(-r, -r * 0.65f, r, r * 0.65f, hoverPaint)
+                canvas.drawLine(-r - 4f, 0f, r + 4f, 0f, hoverPaint)
+            }
             canvas.restore()
             drawCalls += 2
         }
@@ -1696,12 +2409,138 @@ private class UnifiedCanvasRenderView(
         }
     }
 
-    private fun drawMathTextLabels(canvas: Canvas, labels: List<CanvasTextLabelEntity>, safeZoom: Float): Int {
+    private fun applyLassoTransformToMatrix(t: LassoTransform) {
+        lassoMatrix.reset()
+        lassoMatrix.postTranslate(-t.pivotX, -t.pivotY)
+        lassoMatrix.postScale(t.scaleX, t.scaleY)
+        lassoMatrix.postRotate(t.rotationDeg)
+        lassoMatrix.postTranslate(t.pivotX + t.translateX, t.pivotY + t.translateY)
+    }
+
+    private fun drawLassoLivePreviewStrokes(canvas: Canvas, safeZoom: Float): Int {
+        var calls = 0
+        applyLassoTransformToMatrix(lassoLiveTransform)
+        canvas.save()
+        canvas.concat(lassoMatrix)
+        for (i in lassoPreviewStrokes.indices) {
+            val s = lassoPreviewStrokes[i]
+            calls += proRenderer.renderStroke(
+                canvas = canvas,
+                strokeId = s.strokeId,
+                points = s.points,
+                predicted = null,
+                tool = s.tool,
+                colorHex = s.color,
+                baseWidth = s.baseWidth,
+                rawParams = s.brushParams,
+                shapeType = s.shapeType,
+                safeZoom = safeZoom,
+                layerBlendMode = BlendModeType.NORMAL,
+                measurementUnit = precisionGuides.measurementUnit,
+                scaleFactor = precisionGuides.scaleFactor,
+                isDarkCanvas = isDarkMode,
+            )
+        }
+        canvas.restore()
+        return calls
+    }
+
+    private fun drawActiveLassoLoop(canvas: Canvas, safeZoom: Float): Int {
+        lassoLoopPath.reset()
+        lassoLoopPath.moveTo(activeLassoLoopPoints[0].x, activeLassoLoopPoints[0].y)
+        for (i in 1 until activeLassoLoopPoints.size) {
+            lassoLoopPath.lineTo(activeLassoLoopPoints[i].x, activeLassoLoopPoints[i].y)
+        }
+        lassoBoxPaint.strokeWidth = 2.2f / safeZoom.coerceAtLeast(0.2f)
+        canvas.drawPath(lassoLoopPath, lassoBoxPaint)
+        return 1
+    }
+
+    private fun drawInteractiveLassoBox(canvas: Canvas, bounds: BoundingBox, safeZoom: Float): Int {
+        val invZ = 1f / safeZoom.coerceAtLeast(0.18f)
+        val t = lassoLiveTransform
+        val hasLiveTransform = !t.isIdentity
+
+        canvas.save()
+        if (hasLiveTransform) {
+            applyLassoTransformToMatrix(t)
+            canvas.concat(lassoMatrix)
+        }
+
+        val strokeW = 2.0f * invZ
+        lassoBoxPaint.strokeWidth = strokeW
+        lassoHandleStrokePaint.strokeWidth = 2.2f * invZ
+
+        reusableRect.set(bounds.minX, bounds.minY, bounds.maxX, bounds.maxY)
+        canvas.drawRect(reusableRect, lassoBoxPaint)
+
+        val cornerR = (7.5f * density) * invZ
+        val edgeHalf = (5.5f * density) * invZ
+        val rotStem = (34f * density) * invZ
+
+        // 4 Corner handles (proportional resize)
+        lassoCornerXs[0] = bounds.minX; lassoCornerYs[0] = bounds.minY
+        lassoCornerXs[1] = bounds.maxX; lassoCornerYs[1] = bounds.minY
+        lassoCornerXs[2] = bounds.maxX; lassoCornerYs[2] = bounds.maxY
+        lassoCornerXs[3] = bounds.minX; lassoCornerYs[3] = bounds.maxY
+        for (i in 0 until 4) {
+            canvas.drawCircle(lassoCornerXs[i], lassoCornerYs[i], cornerR, handleFillPaint)
+            canvas.drawCircle(lassoCornerXs[i], lassoCornerYs[i], cornerR, lassoHandleStrokePaint)
+        }
+
+        // 4 Edge handles (single-axis X / Y resize)
+        lassoEdgeXs[0] = bounds.centerX; lassoEdgeYs[0] = bounds.minY
+        lassoEdgeXs[1] = bounds.maxX; lassoEdgeYs[1] = bounds.centerY
+        lassoEdgeXs[2] = bounds.centerX; lassoEdgeYs[2] = bounds.maxY
+        lassoEdgeXs[3] = bounds.minX; lassoEdgeYs[3] = bounds.centerY
+        for (i in 0 until 4) {
+            reusableRect.set(
+                lassoEdgeXs[i] - edgeHalf,
+                lassoEdgeYs[i] - edgeHalf,
+                lassoEdgeXs[i] + edgeHalf,
+                lassoEdgeYs[i] + edgeHalf,
+            )
+            canvas.drawRoundRect(reusableRect, edgeHalf * 0.45f, edgeHalf * 0.45f, handleFillPaint)
+            canvas.drawRoundRect(reusableRect, edgeHalf * 0.45f, edgeHalf * 0.45f, lassoHandleStrokePaint)
+        }
+
+        // Top Rotation handle + stem
+        val rotX = bounds.centerX
+        val rotY = bounds.minY - rotStem
+        canvas.drawLine(bounds.centerX, bounds.minY, rotX, rotY, lassoHandleStrokePaint)
+        canvas.drawCircle(rotX, rotY, cornerR * 1.1f, handleFillPaint)
+        canvas.drawCircle(rotX, rotY, cornerR * 1.1f, lassoHandleStrokePaint)
+
+        if (lassoIsRotating && abs(t.rotationDeg) >= 0.5f) {
+            lassoAngleTextPaint.textSize = (12f * density) * invZ
+            canvas.drawText("${t.rotationDeg.roundToInt()}°", rotX, rotY - cornerR * 1.8f, lassoAngleTextPaint)
+        }
+
+        canvas.restore()
+        return 20
+    }
+
+    private fun drawMathTextLabels(
+        canvas: Canvas,
+        labels: List<CanvasTextLabelEntity>,
+        safeZoom: Float,
+        pageIndexFilter: Int?,
+        pageBounds: BoundingBox?,
+    ): Int {
         var calls = 0
         val invZ = 1f / safeZoom.coerceAtLeast(0.2f)
-        for (lbl in labels) {
+        val hasLassoMove = !lassoLiveTransform.isIdentity && selectedMathLabelIds.isNotEmpty()
+        for (i in labels.indices) {
+            val lbl = labels[i]
             val box = lbl.worldBoundingBox()
+            if (pageIndexFilter != null && lbl.pageIndex != pageIndexFilter && (pageBounds == null || !box.intersects(pageBounds))) {
+                continue
+            }
             canvas.save()
+            if (hasLassoMove && lbl.id in selectedMathLabelIds) {
+                applyLassoTransformToMatrix(lassoLiveTransform)
+                canvas.concat(lassoMatrix)
+            }
             if (lbl.rotationDeg != 0f) {
                 canvas.rotate(lbl.rotationDeg, box.centerX, box.centerY)
             }
@@ -1710,12 +2549,11 @@ private class UnifiedCanvasRenderView(
             canvas.drawText(lbl.text, lbl.worldX, lbl.worldY, labelTextPaint)
             calls++
 
-            if (lbl.id == selectedMathLabelId) {
+            if (lbl.id == selectedMathLabelId && selectedStrokeIds.isEmpty()) {
                 reusableRect.set(box.minX, box.minY, box.maxX, box.maxY)
                 labelSelBoxPaint.strokeWidth = 2f * invZ
                 canvas.drawRect(reusableRect, labelSelBoxPaint)
 
-                // 4 corner resize handles
                 val hr = 7f * invZ
                 canvas.drawCircle(box.minX, box.minY, hr, handleFillPaint)
                 canvas.drawCircle(box.minX, box.minY, hr, labelSelBoxPaint)
@@ -1726,7 +2564,6 @@ private class UnifiedCanvasRenderView(
                 canvas.drawCircle(box.minX, box.maxY, hr, handleFillPaint)
                 canvas.drawCircle(box.minX, box.maxY, hr, labelSelBoxPaint)
 
-                // Top rotation handle
                 val rotY = box.minY - 30f * invZ
                 canvas.drawLine(box.centerX, box.minY, box.centerX, rotY, labelSelBoxPaint)
                 canvas.drawCircle(box.centerX, rotY, hr, handleFillPaint)
@@ -1738,7 +2575,13 @@ private class UnifiedCanvasRenderView(
         return calls
     }
 
-    private fun drawPinnedAiCards(canvas: Canvas, cards: List<PinnedAiNoteCard>, safeZoom: Float): Int {
+    private fun drawPinnedAiCards(
+        canvas: Canvas,
+        cards: List<PinnedAiNoteCard>,
+        safeZoom: Float,
+        pageIndexFilter: Int?,
+        pageBounds: BoundingBox?,
+    ): Int {
         var calls = 0
         val invZ = 1f / safeZoom.coerceAtLeast(0.2f)
         aiCardStrokePaint.strokeWidth = 1.6f * invZ
@@ -1746,12 +2589,22 @@ private class UnifiedCanvasRenderView(
         aiCardBgPaint.color = if (isDarkMode) 0xEB181A24.toInt() else 0xF5FFFFFF.toInt()
         aiTitlePaint.color = if (isDarkMode) 0xFFF8FAFC.toInt() else 0xFF0F172A.toInt()
         aiBodyPaint.color = if (isDarkMode) 0xFFCBD5E1.toInt() else 0xFF334155.toInt()
+        val hasLassoMove = !lassoLiveTransform.isIdentity && selectedAiCardIds.isNotEmpty()
 
-        for (card in cards) {
+        for (i in cards.indices) {
+            val card = cards[i]
             val box = card.worldBoundingBox()
+            if (pageIndexFilter != null && card.pageIndex != pageIndexFilter && (pageBounds == null || !box.intersects(pageBounds))) {
+                continue
+            }
             val isSelected = card.cardId == selectedAiCardId || card.cardId in selectedAiCardIds
 
-            // Discreet connector line from anchor to card edge
+            canvas.save()
+            if (hasLassoMove && card.cardId in selectedAiCardIds) {
+                applyLassoTransformToMatrix(lassoLiveTransform)
+                canvas.concat(lassoMatrix)
+            }
+
             canvas.drawLine(card.anchorX, card.anchorY, box.minX, box.minY + 18f, aiCardStrokePaint)
             calls++
 
@@ -1772,14 +2625,12 @@ private class UnifiedCanvasRenderView(
                 canvas.save()
                 canvas.clipRect(box.minX + 2f, box.minY + 2f, box.maxX - 2f, box.maxY - 2f)
 
-                // Header bar
                 reusableRect.set(box.minX, box.minY, box.maxX, box.minY + headerH)
                 canvas.drawRect(reusableRect, aiCardHeaderPaint)
                 aiTitlePaint.textSize = (13.5f * card.scale).coerceIn(10f, 28f)
                 canvas.drawText("✨ ${card.title}", box.minX + 12f, box.minY + headerH * 0.68f, aiTitlePaint)
                 calls += 2
 
-                // Reflowed multi-line body text inside card width/height
                 val bodyFontSize = (11.5f * card.scale).coerceIn(9f, 24f)
                 aiBodyPaint.textSize = bodyFontSize
                 val lineHeight = bodyFontSize * 1.38f
@@ -1787,52 +2638,54 @@ private class UnifiedCanvasRenderView(
                 var textY = box.minY + headerH + lineHeight + 2f
                 val maxTextY = box.maxY - 8f
 
-                for (paragraph in card.markdownBody.split('\n')) {
-                    if (textY > maxTextY) break
-                    var start = 0
-                    val pText = paragraph.trimEnd()
-                    if (pText.isEmpty()) {
+                val body = card.markdownBody
+                var paraStart = 0
+                val bodyLen = body.length
+                while (paraStart <= bodyLen && textY <= maxTextY) {
+                    val nlIdx = body.indexOf('\n', paraStart)
+                    val paraEnd = if (nlIdx >= 0) nlIdx else bodyLen
+                    var start = paraStart
+                    if (paraEnd == paraStart) {
                         textY += lineHeight * 0.6f
-                        continue
-                    }
-                    while (start < pText.length && textY <= maxTextY) {
-                        var count = aiBodyPaint.breakText(pText, start, pText.length, true, maxTextWidth, null)
-                        if (count <= 0) break
-                        // Try breaking cleanly on word boundary if not at end of paragraph
-                        if (start + count < pText.length) {
-                            val lastSpace = pText.lastIndexOf(' ', start + count - 1)
-                            if (lastSpace > start + count / 3) {
-                                count = lastSpace - start + 1
+                    } else {
+                        while (start < paraEnd && textY <= maxTextY) {
+                            var count = aiBodyPaint.breakText(body, start, paraEnd, true, maxTextWidth, null)
+                            if (count <= 0) break
+                            if (start + count < paraEnd) {
+                                val lastSpace = body.lastIndexOf(' ', start + count - 1)
+                                if (lastSpace > start + count / 3) {
+                                    count = lastSpace - start + 1
+                                }
                             }
+                            canvas.drawText(body, start, start + count, box.minX + 12f, textY, aiBodyPaint)
+                            calls++
+                            start += count
+                            while (start < paraEnd && body[start] == ' ') start++
+                            textY += lineHeight
                         }
-                        canvas.drawText(pText, start, start + count, box.minX + 12f, textY, aiBodyPaint)
-                        calls++
-                        start += count
-                        while (start < pText.length && pText[start] == ' ') start++
-                        textY += lineHeight
                     }
+                    if (nlIdx < 0) break
+                    paraStart = nlIdx + 1
                 }
                 canvas.restore()
             }
 
-            // Selection handles (4 corners + right/bottom edges) when selected & expanded
-            if (card.cardId == selectedAiCardId && !card.isCollapsed) {
+            if (card.cardId == selectedAiCardId && !card.isCollapsed && selectedStrokeIds.isEmpty()) {
                 val hr = 6.5f * invZ
                 labelSelBoxPaint.strokeWidth = 2f * invZ
-                val handles = arrayOf(
-                    box.minX to box.minY,
-                    box.maxX to box.minY,
-                    box.maxX to box.maxY,
-                    box.minX to box.maxY,
-                    box.maxX to box.centerY,
-                    box.centerX to box.maxY,
-                )
-                for ((hx, hy) in handles) {
-                    canvas.drawCircle(hx, hy, hr, handleFillPaint)
-                    canvas.drawCircle(hx, hy, hr, labelSelBoxPaint)
+                aiHandleXs[0] = box.minX; aiHandleYs[0] = box.minY
+                aiHandleXs[1] = box.maxX; aiHandleYs[1] = box.minY
+                aiHandleXs[2] = box.maxX; aiHandleYs[2] = box.maxY
+                aiHandleXs[3] = box.minX; aiHandleYs[3] = box.maxY
+                aiHandleXs[4] = box.maxX; aiHandleYs[4] = box.centerY
+                aiHandleXs[5] = box.centerX; aiHandleYs[5] = box.maxY
+                for (h in 0 until 6) {
+                    canvas.drawCircle(aiHandleXs[h], aiHandleYs[h], hr, handleFillPaint)
+                    canvas.drawCircle(aiHandleXs[h], aiHandleYs[h], hr, labelSelBoxPaint)
                     calls += 2
                 }
             }
+            canvas.restore()
         }
         return calls
     }
@@ -1852,6 +2705,7 @@ private class UnifiedCanvasRenderView(
             measurementUnit = precisionGuides.measurementUnit,
             scaleFactor = precisionGuides.scaleFactor,
             isDarkCanvas = isDarkMode,
+            alreadyResampled = activeWetAlreadyResampled,
         )
 
     private fun drawProStudioGuidesWorld(canvas: Canvas, visibleWorld: BoundingBox, safeZoom: Float): Int {
@@ -1977,47 +2831,6 @@ private class UnifiedCanvasRenderView(
         for (line in geom.lines) { canvas.drawLine(line.x1, line.y1, line.x2, line.y2, gridPaint); calls++ }
         val dotRadius = 1.7f / safeZoom.coerceAtLeast(0.08f)
         for (dot in geom.dots) { canvas.drawCircle(dot.x, dot.y, dotRadius, gridPaint); calls++ }
-        return calls
-    }
-
-    private fun drawLayerStrokes(canvas: Canvas, layer: CanvasLayer, strokes: List<VectorStroke>, safeZoom: Float): Int {
-        var calls = 0
-        val colorFilter = ProStrokeRenderer.buildLayerColorMatrixFilter(
-            layer.hueShiftDeg, layer.saturationScale, layer.brightnessShift,
-        )
-        val needsLayerSave = layer.opacity < 0.99f || layer.blendMode != BlendModeType.NORMAL || colorFilter != null
-        val saveCount = if (needsLayerSave) {
-            layerSavePaint.alpha = (layer.opacity * 255).toInt().coerceIn(0, 255)
-            layerSavePaint.blendMode = ProStrokeRenderer.toAndroidBlendMode(layer.blendMode)
-            layerSavePaint.colorFilter = colorFilter
-            canvas.saveLayer(null, layerSavePaint)
-        } else {
-            -1
-        }
-
-        for (stroke in strokes) {
-            if (stroke.points.isEmpty()) continue
-            calls += proRenderer.renderStroke(
-                canvas = canvas,
-                strokeId = stroke.strokeId,
-                points = stroke.points,
-                predicted = null,
-                tool = stroke.tool,
-                colorHex = stroke.color,
-                baseWidth = stroke.baseWidth,
-                rawParams = stroke.brushParams,
-                shapeType = stroke.shapeType,
-                safeZoom = safeZoom,
-                layerBlendMode = if (needsLayerSave) BlendModeType.NORMAL else layer.blendMode,
-                measurementUnit = precisionGuides.measurementUnit,
-                scaleFactor = precisionGuides.scaleFactor,
-                isDarkCanvas = isDarkMode,
-            )
-        }
-        if (saveCount >= 0) {
-            layerSavePaint.colorFilter = null
-            canvas.restoreToCount(saveCount)
-        }
         return calls
     }
 

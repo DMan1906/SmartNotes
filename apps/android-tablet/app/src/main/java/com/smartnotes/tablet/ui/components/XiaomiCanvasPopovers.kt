@@ -368,8 +368,8 @@ fun XiaomiToolSettingsPopover(
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                         listOf(
-                            BrushTool.ERASER_STROKE to "Stroke",
                             BrushTool.ERASER_PARTIAL to "Precizie",
+                            BrushTool.ERASER_STROKE to "Stroke",
                             BrushTool.KNEADED_ERASER to "Kneaded",
                         ).forEach { (eTool, lbl) ->
                             FilterChip(
@@ -378,6 +378,15 @@ fun XiaomiToolSettingsPopover(
                                 label = { Text(lbl, fontSize = 10.sp) },
                             )
                         }
+                    }
+                    if (config.tool == BrushTool.ERASER_PARTIAL || config.tool == BrushTool.KNEADED_ERASER) {
+                        LabeledNumericSlider(
+                            label = "Softness",
+                            valueText = "${(params.softness * 100).toInt()}%",
+                            value = params.softness,
+                            range = 0f..1f,
+                            onChange = { onUpdateConfig(config.copy(params = params.copy(softness = it))) },
+                        )
                     }
                     Row(
                         modifier = Modifier.fillMaxWidth(),

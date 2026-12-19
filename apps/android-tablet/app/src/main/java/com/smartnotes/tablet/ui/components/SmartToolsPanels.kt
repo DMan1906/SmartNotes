@@ -461,6 +461,8 @@ fun SemanticLassoActionBar(
     supportsMath: Boolean,
     onDuplicate: () -> Unit,
     onRecolor: () -> Unit,
+    onFlipHorizontal: () -> Unit,
+    onFlipVertical: () -> Unit,
     onDelete: () -> Unit,
     onExplain: () -> Unit,
     onCalculateMath: () -> Unit,
@@ -475,16 +477,18 @@ fun SemanticLassoActionBar(
     ) {
         Row(
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text("Lasso ($selectedCount)", color = ElectricViolet, fontWeight = FontWeight.Bold, fontSize = 11.sp)
             if (supportsMath) {
-                TextButton(onClick = onCalculateMath) { Text("Calculează (=)", fontSize = 11.sp, color = Color(0xFF34D399)) }
+                TextButton(onClick = onCalculateMath) { Text("Math (=)", fontSize = 11.sp, color = Color(0xFF34D399)) }
             }
-            TextButton(onClick = onExplain) { Text("✨ Explain", fontSize = 11.sp, color = Color.White) }
-            TextButton(onClick = onRecolor) { Text("🎨 Recolor", fontSize = 11.sp, color = Color.White) }
+            TextButton(onClick = onExplain) { Text("✨ AI", fontSize = 11.sp, color = Color.White) }
+            TextButton(onClick = onRecolor) { Text("🎨 Culoare", fontSize = 11.sp, color = Color.White) }
             TextButton(onClick = onDuplicate) { Text("⧉ Duplică", fontSize = 11.sp, color = Color.White) }
+            TextButton(onClick = onFlipHorizontal) { Text("⇆ H", fontSize = 11.sp, color = Color.White) }
+            TextButton(onClick = onFlipVertical) { Text("⇅ V", fontSize = 11.sp, color = Color.White) }
             TextButton(onClick = onDelete) { Text("🗑", fontSize = 12.sp, color = Color(0xFFF87171)) }
             TextButton(onClick = onClearSelection) { Text("×", color = Color.LightGray) }
         }

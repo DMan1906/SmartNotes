@@ -16,8 +16,11 @@ import android.graphics.PorterDuffXfermode
 import android.graphics.RectF
 import android.view.View
 import com.smartnotes.engine.brush.BrushRenderEngine
+import com.smartnotes.engine.brush.ContinuousArcResampler
+import com.smartnotes.engine.brush.ConvexCapsuleSegment
+import com.smartnotes.engine.brush.ConvexPolygonSegment
+import com.smartnotes.engine.brush.ConvexStrokeGeometry
 import com.smartnotes.engine.brush.ProBrushEngine
-import com.smartnotes.engine.brush.StrokeArcLengthResampler
 import com.smartnotes.engine.brush.ToolConfig
 import com.smartnotes.engine.color.ColorMath
 import com.smartnotes.engine.model.BlendModeType
@@ -37,37 +40,43 @@ import kotlin.math.sin
 import kotlin.random.Random
 
 /**
- * Zero-allocation 6-Engine Pro Stroke Renderer shared identically by the 120Hz Canvas
- * and the Xiaomi Canvas Live S-Curve Preview Popover / Brush Library!
+ * Zero-Allocation Industry-Standard 6-Engine Pro Stroke Renderer (Apple PencilKit / Jetpack Ink / Concepts model):
  *
- * 6 Distinct Rendering Engines:
- * 1. VECTOR_RIBBON       -> Crisp vector / true variable-width filled polygon ribbon (pressure + velocity + taper + barrel roll)
- * 2. GRAIN_TEXTURE       -> Procedural paper-tooth BitmapShader + authentic Tilt Shading up to 4.5x + Pencil Hardness (2H/HB/2B/6B)
- * 3. WET_PIGMENT_STAMP   -> Organic marbled watercolor stamp with edge darkening & elastic tapered belly
- * 4. GAUSSIAN_SOFT_STAMP -> Cumulative feathered Gaussian airbrush spray & Neon additive glow + bright core
- * 5. BRISTLE_SMUDGE      -> Directional multi-bristle oil/gouache/sumi/smudge stamp rotated along stroke + barrel roll
- * 6. PATTERN_STAMP       -> Technical ISO line styles, parallel/cross hatching, halftone screentone, deterministic stipple/noise
+ * - ZERO `PathFillType.EvenOdd` and ZERO naive single-contour left/right polygons!
+ * - Variable-width strokes rendered as strictly convex tangent capsules (`ConvexStrokeGeometry.buildCapsuleStrip`).
+ * - Chisel brushes (Highlighter, Alcohol Marker, Flat Italic) rendered as strictly convex 2D hull segments
+ *   (`ConvexStrokeGeometry.buildChiselStrip`) -> guaranteed zero bowties and zero self-intersection holes!
+ * - Per-stroke `saveLayerAlpha` / `saveLayer` isolation for ALL translucent brushes (`opacity < 1.0`,
+ *   Highlighter, Alcohol Marker, Watercolor, Airbrush) with full inner opacity (`alpha = 255`, `SRC_OVER`,
+ *   `Path.FillType.WINDING`) -> looping repeatedly within the same stroke stays 100% uniform!
+ * - Continuous Catmull-Rom arc-length resampling with persistent `residualDistance` -> zero broken/dotted lines!
+ * - Sharp Miter corners (`Paint.Join.MITER`, `lineTo + close`) preserved for snapped Squares/Rectangles/Triangles!
  */
 class ProStrokeRenderer {
 
-    private val cachedStrokePaths = HashMap<String, Path>(320)
-    private val cachedResampledStrokes = HashMap<String, List<StrokePoint>>(320)
-    private val reusablePath = Path()
+    private val cachedStrokePaths = HashMap<String, Path>(256)
+    private val cachedResampledStrokes = HashMap<String, List<StrokePoint>>(256)
+    private val cachedCapsules = HashMap<String, List<ConvexCapsuleSegment>>(256)
+    private val cachedChisels = HashMap<String, List<ConvexPolygonSegment>>(256)
+
+    // Pre-allocated scratch geometry (ZERO allocations inside onDraw / renderStroke!)
+    private val reusablePath = Path().apply { fillType = Path.FillType.WINDING }
+    private val segmentPath = Path().apply { fillType = Path.FillType.WINDING }
     private val reusableRect = RectF()
     private val strokeBoundsRect = RectF()
-    private val wetStrokeLayerPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val strokeLayerPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val shaderMatrix = Matrix()
 
-    // Pre-allocated Paints (ZERO allocations inside onDraw!)
+    // Pre-allocated Paints
     private val vectorStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeCap = Paint.Cap.ROUND
         strokeJoin = Paint.Join.ROUND
     }
-    private val ribbonFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    private val convexFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
     }
-    // Sharp Miter polygon paint (preserves Fix #3: exact 90° corners for Squares/Rectangles/Triangles)
+    // Sharp Miter polygon paint (preserves exact 90° corners for Squares/Rectangles/Triangles)
     private val polygonPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeJoin = Paint.Join.MITER
@@ -98,7 +107,7 @@ class ProStrokeRenderer {
     private val dotEffect = DashPathEffect(floatArrayOf(2.5f, 7.5f), 0f)
     private val dashDotEffect = DashPathEffect(floatArrayOf(14f, 6f, 3f, 6f), 0f)
 
-    // Pre-allocated Multiply xfermode + tiny color-filter cache (avoids allocating PorterDuffColorFilter per stamp!)
+    // Pre-allocated Multiply / Screen xfermodes + cached tint color filter
     private val multiplyXfer = PorterDuffXfermode(PorterDuff.Mode.MULTIPLY)
     private val screenXfer = PorterDuffXfermode(PorterDuff.Mode.SCREEN)
     private var lastFilterColor: Int = Int.MIN_VALUE
@@ -107,12 +116,16 @@ class ProStrokeRenderer {
     fun clearCache() {
         cachedStrokePaths.clear()
         cachedResampledStrokes.clear()
+        cachedCapsules.clear()
+        cachedChisels.clear()
     }
 
     fun invalidateStroke(strokeId: String) {
         cachedStrokePaths.remove(strokeId)
         cachedStrokePaths.remove("${strokeId}_core")
         cachedResampledStrokes.remove(strokeId)
+        cachedCapsules.remove(strokeId)
+        cachedChisels.remove(strokeId)
     }
 
     private fun getOrResamplePoints(
@@ -120,15 +133,15 @@ class ProStrokeRenderer {
         points: List<StrokePoint>,
         baseWidth: Float,
         spacingFactor: Float,
-        predicted: Pair<Float, Float>?,
+        alreadyResampled: Boolean,
     ): List<StrokePoint> {
-        if (points.size < 2) return points
-        if (strokeId != null && predicted == null) {
+        if (points.size < 2 || alreadyResampled) return points
+        if (strokeId != null) {
             return cachedResampledStrokes.getOrPut(strokeId) {
-                StrokeArcLengthResampler.resample(points, baseWidth, spacingFactor)
+                ContinuousArcResampler.resampleStroke(points, baseWidth, spacingFactor)
             }
         }
-        return StrokeArcLengthResampler.resample(points, baseWidth, spacingFactor, maxOutputPoints = 1800)
+        return ContinuousArcResampler.resampleStroke(points, baseWidth, spacingFactor, maxOutputPoints = 4000)
     }
 
     private fun tintFilterFor(rgbColor: Int): PorterDuffColorFilter {
@@ -138,6 +151,60 @@ class ProStrokeRenderer {
             cachedTintFilter = PorterDuffColorFilter(opaque, PorterDuff.Mode.SRC_IN)
         }
         return cachedTintFilter!!
+    }
+
+    private fun computeStrokeBoundsInto(
+        target: RectF,
+        points: List<StrokePoint>,
+        predicted: Pair<Float, Float>?,
+        pad: Float,
+    ) {
+        var minX = Float.POSITIVE_INFINITY
+        var minY = Float.POSITIVE_INFINITY
+        var maxX = Float.NEGATIVE_INFINITY
+        var maxY = Float.NEGATIVE_INFINITY
+        for (i in points.indices) {
+            val pt = points[i]
+            if (pt.x < minX) minX = pt.x
+            if (pt.y < minY) minY = pt.y
+            if (pt.x > maxX) maxX = pt.x
+            if (pt.y > maxY) maxY = pt.y
+        }
+        if (predicted != null) {
+            if (predicted.first < minX) minX = predicted.first
+            if (predicted.second < minY) minY = predicted.second
+            if (predicted.first > maxX) maxX = predicted.first
+            if (predicted.second > maxY) maxY = predicted.second
+        }
+        target.set(minX - pad, minY - pad, maxX + pad, maxY + pad)
+    }
+
+    /**
+     * Opens a tight per-stroke isolated offscreen layer so overlapping convex capsules, chisel hulls,
+     * or stamps within the SAME stroke composite cleanly ONCE at the exact target opacity and blend mode.
+     */
+    private fun openIsolatedStrokeLayer(
+        canvas: Canvas,
+        points: List<StrokePoint>,
+        predicted: Pair<Float, Float>?,
+        pad: Float,
+        alphaInt: Int,
+        useMultiply: Boolean,
+        layerBlendMode: BlendModeType,
+    ): Int {
+        computeStrokeBoundsInto(strokeBoundsRect, points, predicted, pad)
+        return if (!useMultiply && layerBlendMode == BlendModeType.NORMAL) {
+            canvas.saveLayerAlpha(strokeBoundsRect, alphaInt)
+        } else {
+            strokeLayerPaint.alpha = alphaInt
+            if (useMultiply) {
+                strokeLayerPaint.xfermode = multiplyXfer
+            } else {
+                strokeLayerPaint.xfermode = null
+                strokeLayerPaint.blendMode = toAndroidBlendMode(layerBlendMode)
+            }
+            canvas.saveLayer(strokeBoundsRect, strokeLayerPaint)
+        }
     }
 
     fun renderStroke(
@@ -155,15 +222,24 @@ class ProStrokeRenderer {
         measurementUnit: MeasurementUnit = MeasurementUnit.MM,
         scaleFactor: Float = 1.0f,
         isDarkCanvas: Boolean = true,
+        alreadyResampled: Boolean = false,
     ): Int {
         if (points.isEmpty()) return 0
+        // Eraser tools never render visible ink paths; cursor outline is rendered separately
+        if (tool == BrushTool.ERASER_PARTIAL || tool == BrushTool.ERASER_STROKE || tool == BrushTool.KNEADED_ERASER) {
+            return 0
+        }
+
         val def = ProBrushEngine.definitionFor(tool)
         val params = rawParams ?: def.defaultParams
         val argb = ColorMath.hexToArgbInt(colorHex)
         val baseOpacity = params.opacity.coerceIn(0.05f, 1.0f)
 
-        // 1. Sharp Miter polygons (Fix #3: TRIANGLE / RECTANGLE / SQUARE / POLYGON ALWAYS sharp Miter!)
-        val isSharpPolygon = shapeType in setOf(ShapeType.TRIANGLE, ShapeType.RECTANGLE, ShapeType.SQUARE, ShapeType.POLYGON)
+        // 1. Sharp Miter polygons (preserved: TRIANGLE / RECTANGLE / SQUARE / POLYGON ALWAYS sharp Miter!)
+        val isSharpPolygon = shapeType == ShapeType.TRIANGLE ||
+            shapeType == ShapeType.RECTANGLE ||
+            shapeType == ShapeType.SQUARE ||
+            shapeType == ShapeType.POLYGON
         if (isSharpPolygon && points.size >= 3) {
             polygonPaint.color = argb
             polygonPaint.alpha = (baseOpacity * 255f).toInt().coerceIn(20, 255)
@@ -177,31 +253,31 @@ class ProStrokeRenderer {
 
         // 2. Dispatch to the exact real rendering engine for this brush
         return when (def.renderEngine) {
-            BrushRenderEngine.VECTOR_RIBBON -> drawVectorRibbon(
-                canvas, strokeId, points, predicted, tool, argb, baseWidth, params, shapeType, safeZoom, layerBlendMode, measurementUnit, scaleFactor, isDarkCanvas,
+            BrushRenderEngine.VECTOR_RIBBON -> drawVectorOrConvexRibbon(
+                canvas, strokeId, points, predicted, tool, argb, baseWidth, params, shapeType, safeZoom, layerBlendMode, measurementUnit, scaleFactor, isDarkCanvas, alreadyResampled,
             )
             BrushRenderEngine.GRAIN_TEXTURE -> drawGrainTexture(
-                canvas, strokeId, points, predicted, tool, argb, baseWidth, params, safeZoom, layerBlendMode,
+                canvas, strokeId, points, predicted, tool, argb, baseWidth, params, safeZoom, layerBlendMode, alreadyResampled,
             )
             BrushRenderEngine.WET_PIGMENT_STAMP -> drawWetPigment(
-                canvas, strokeId, points, predicted, argb, baseWidth, params, safeZoom, layerBlendMode, isDarkCanvas,
+                canvas, strokeId, points, predicted, argb, baseWidth, params, safeZoom, layerBlendMode, isDarkCanvas, alreadyResampled,
             )
             BrushRenderEngine.GAUSSIAN_SOFT_STAMP -> drawGaussianSoftOrNeon(
-                canvas, strokeId, points, predicted, tool, argb, baseWidth, params, safeZoom, layerBlendMode,
+                canvas, strokeId, points, predicted, tool, argb, baseWidth, params, safeZoom, layerBlendMode, alreadyResampled,
             )
             BrushRenderEngine.BRISTLE_SMUDGE -> drawBristleOrSmudge(
-                canvas, strokeId, points, predicted, tool, argb, baseWidth, params, safeZoom, layerBlendMode,
+                canvas, strokeId, points, predicted, tool, argb, baseWidth, params, safeZoom, layerBlendMode, alreadyResampled,
             )
             BrushRenderEngine.PATTERN_STAMP -> drawPatternStroke(
-                canvas, strokeId, points, predicted, tool, argb, baseWidth, params, safeZoom, layerBlendMode,
+                canvas, strokeId, points, predicted, tool, argb, baseWidth, params, safeZoom, layerBlendMode, alreadyResampled,
             )
         }
     }
 
     // =========================================================================
-    // ENGINE 1: VECTOR_RIBBON (Ballpoint, Gel, Technical, Fountain, Calligraphy, G-Pen, Chisel Markers)
+    // ENGINE 1: VECTOR_RIBBON — Strictly Convex Capsules & Chisel Convex Hulls + saveLayerAlpha!
     // =========================================================================
-    private fun drawVectorRibbon(
+    private fun drawVectorOrConvexRibbon(
         canvas: Canvas,
         strokeId: String?,
         points: List<StrokePoint>,
@@ -216,6 +292,7 @@ class ProStrokeRenderer {
         measurementUnit: MeasurementUnit,
         scaleFactor: Float,
         isDarkCanvas: Boolean,
+        alreadyResampled: Boolean,
     ): Int {
         val isTranslucentMarker = tool == BrushTool.HIGHLIGHTER ||
             tool == BrushTool.ALCOHOL_MARKER ||
@@ -225,79 +302,177 @@ class ProStrokeRenderer {
         val effectiveOpacity = if (isTranslucentMarker && isDarkCanvas) {
             params.opacity.coerceIn(0.32f, 0.72f)
         } else {
-            params.opacity
+            params.opacity.coerceIn(0.05f, 1.0f)
         }
-        val alpha = (effectiveOpacity * 255f).toInt().coerceIn(14, 255)
+        val targetAlpha = (effectiveOpacity * 255f).toInt().coerceIn(14, 255)
+        val needsIsolation = effectiveOpacity < 0.995f || useMultiply
 
-        // Single dot tap
+        // Single dot tap (intentional stylus dot, e.g. period or dot on 'i')
         if (points.size == 1) {
-            ribbonFillPaint.color = argb
-            ribbonFillPaint.alpha = alpha
-            ribbonFillPaint.xfermode = if (useMultiply) multiplyXfer else null
-            if (!useMultiply) ribbonFillPaint.blendMode = toAndroidBlendMode(layerBlendMode)
-            canvas.drawCircle(points[0].x, points[0].y, (baseWidth * 0.5f).coerceAtLeast(1f), ribbonFillPaint)
-            ribbonFillPaint.xfermode = null
+            convexFillPaint.color = argb
+            convexFillPaint.alpha = targetAlpha
+            convexFillPaint.xfermode = if (useMultiply) multiplyXfer else null
+            if (!useMultiply) convexFillPaint.blendMode = toAndroidBlendMode(layerBlendMode)
+            val r = (baseWidth * 0.5f).coerceAtLeast(1.1f)
+            if (ConvexStrokeGeometry.isChiselTool(tool)) {
+                val fixedRad = Math.toRadians(params.tipAngleDeg.toDouble()).toFloat()
+                val ang = if (abs(points[0].rot) > 0.01f) points[0].rot else fixedRad
+                val hull = ConvexStrokeGeometry.buildChiselSegmentHull(
+                    points[0].x, points[0].y, r, ang,
+                    points[0].x, points[0].y, r, ang,
+                )
+                drawConvexPolygon(canvas, hull, convexFillPaint)
+            } else {
+                canvas.drawCircle(points[0].x, points[0].y, r, convexFillPaint)
+            }
+            convexFillPaint.xfermode = null
             return 1
         }
 
-        // True variable-width filled polygon ribbon for Fountain / Calligraphy / Flat Italic / Brush Lettering / G-Pen / Chisel Markers
-        val usesFilledRibbon = shapeType == ShapeType.FREEHAND && tool in setOf(
-            BrushTool.FOUNTAIN_PEN,
-            BrushTool.CALLIGRAPHY_PEN,
-            BrushTool.FLAT_ITALIC_NIB,
-            BrushTool.BRUSH_LETTERING,
-            BrushTool.INKING_GPEN,
-            BrushTool.HIGHLIGHTER,
-            BrushTool.ALCOHOL_MARKER,
-            BrushTool.ALCOHOL_BRUSH_MARKER,
-        )
+        // Convex Chisel Hulls (Highlighter, Alcohol Marker Chisel, Flat Italic Nib)
+        val isChisel = ConvexStrokeGeometry.isChiselTool(tool)
+        val usesVariableConvex = shapeType == ShapeType.FREEHAND && (
+            isChisel ||
+                tool == BrushTool.FOUNTAIN_PEN ||
+                tool == BrushTool.CALLIGRAPHY_PEN ||
+                tool == BrushTool.BRUSH_LETTERING ||
+                tool == BrushTool.INKING_GPEN ||
+                tool == BrushTool.ALCOHOL_BRUSH_MARKER
+            )
 
-        if (usesFilledRibbon) {
-            ribbonFillPaint.color = argb
-            ribbonFillPaint.alpha = alpha
-            if (useMultiply) {
-                ribbonFillPaint.xfermode = multiplyXfer
+        if (usesVariableConvex) {
+            val smoothPts = getOrResamplePoints(
+                strokeId = strokeId,
+                points = points,
+                baseWidth = baseWidth,
+                spacingFactor = ContinuousArcResampler.defaultSpacingFactorFor(tool),
+                alreadyResampled = alreadyResampled,
+            )
+
+            // Open isolated per-stroke saveLayerAlpha whenever opacity < 1.0 or Multiply is active
+            val maxPad = (baseWidth * 1.8f).coerceAtLeast(14f)
+            val saveCount = if (needsIsolation) {
+                openIsolatedStrokeLayer(canvas, smoothPts, predicted, maxPad, targetAlpha, useMultiply, layerBlendMode)
             } else {
-                ribbonFillPaint.xfermode = null
-                ribbonFillPaint.blendMode = toAndroidBlendMode(layerBlendMode)
+                -1
             }
-            val path = if (strokeId != null && predicted == null) {
-                cachedStrokePaths.getOrPut(strokeId) {
-                    val smoothPts = StrokeArcLengthResampler.resample(points, baseWidth, brushSpacingFactor = 0.22f)
-                    buildRibbonPath(smoothPts, baseWidth, params, tool)
+
+            // Inside isolated layer, draw EVERY convex segment at FULL opacity (255) & SRC_OVER + WINDING!
+            convexFillPaint.color = argb
+            convexFillPaint.alpha = if (saveCount >= 0) 255 else targetAlpha
+            convexFillPaint.xfermode = null
+            convexFillPaint.blendMode = if (saveCount >= 0) BlendMode.SRC_OVER else toAndroidBlendMode(layerBlendMode)
+
+            var calls = 0
+            if (isChisel) {
+                val hulls = if (strokeId != null && predicted == null) {
+                    cachedChisels.getOrPut(strokeId) {
+                        ConvexStrokeGeometry.buildChiselStrip(smoothPts, baseWidth, params, tool)
+                    }
+                } else {
+                    ConvexStrokeGeometry.buildChiselStrip(smoothPts, baseWidth, params, tool)
+                }
+                for (i in hulls.indices) {
+                    drawConvexPolygon(canvas, hulls[i], convexFillPaint)
+                    calls++
+                }
+                if (predicted != null && smoothPts.isNotEmpty()) {
+                    val last = smoothPts.last()
+                    val fixedRad = Math.toRadians(params.tipAngleDeg.toDouble()).toFloat()
+                    val ang = if (abs(last.rot) > 0.01f) last.rot else fixedRad
+                    val r = (baseWidth * 0.5f).coerceAtLeast(0.8f)
+                    val predHull = ConvexStrokeGeometry.buildChiselSegmentHull(
+                        last.x, last.y, r, ang,
+                        predicted.first, predicted.second, r, ang,
+                    )
+                    drawConvexPolygon(canvas, predHull, convexFillPaint)
+                    calls++
                 }
             } else {
-                val smoothPts = StrokeArcLengthResampler.resample(points, baseWidth, brushSpacingFactor = 0.24f, maxOutputPoints = 1200)
-                buildRibbonPathInto(reusablePath, smoothPts, baseWidth, params, tool)
+                val capsules = if (strokeId != null && predicted == null) {
+                    cachedCapsules.getOrPut(strokeId) {
+                        ConvexStrokeGeometry.buildCapsuleStrip(smoothPts, baseWidth, params, tool)
+                    }
+                } else {
+                    ConvexStrokeGeometry.buildCapsuleStrip(smoothPts, baseWidth, params, tool)
+                }
+                if (capsules.isNotEmpty()) {
+                    // Initial start cap circle
+                    val first = capsules[0]
+                    canvas.drawCircle(first.x0, first.y0, first.r0, convexFillPaint)
+                    calls++
+                    for (i in capsules.indices) {
+                        val cap = capsules[i]
+                        if (cap.hasQuad) {
+                            segmentPath.reset()
+                            segmentPath.fillType = Path.FillType.WINDING
+                            segmentPath.moveTo(cap.q0x, cap.q0y)
+                            segmentPath.lineTo(cap.q1x, cap.q1y)
+                            segmentPath.lineTo(cap.q2x, cap.q2y)
+                            segmentPath.lineTo(cap.q3x, cap.q3y)
+                            segmentPath.close()
+                            canvas.drawPath(segmentPath, convexFillPaint)
+                            calls++
+                        }
+                        canvas.drawCircle(cap.x1, cap.y1, cap.r1, convexFillPaint)
+                        calls++
+                    }
+                    if (predicted != null) {
+                        val lastCap = capsules.last()
+                        val predCap = ConvexStrokeGeometry.buildCapsule(
+                            lastCap.x1, lastCap.y1, lastCap.r1,
+                            predicted.first, predicted.second, lastCap.r1,
+                        )
+                        if (predCap.hasQuad) {
+                            segmentPath.reset()
+                            segmentPath.fillType = Path.FillType.WINDING
+                            segmentPath.moveTo(predCap.q0x, predCap.q0y)
+                            segmentPath.lineTo(predCap.q1x, predCap.q1y)
+                            segmentPath.lineTo(predCap.q2x, predCap.q2y)
+                            segmentPath.lineTo(predCap.q3x, predCap.q3y)
+                            segmentPath.close()
+                            canvas.drawPath(segmentPath, convexFillPaint)
+                        }
+                        canvas.drawCircle(predCap.x1, predCap.y1, predCap.r1, convexFillPaint)
+                        calls += 2
+                    }
+                }
             }
-            canvas.drawPath(path, ribbonFillPaint)
-            ribbonFillPaint.xfermode = null
-            return 1
+
+            if (saveCount >= 0) {
+                canvas.restoreToCount(saveCount)
+                strokeLayerPaint.xfermode = null
+            }
+            return calls.coerceAtLeast(1)
         }
 
-        // Crisp Ballpoint / Gel / Technical / Fineliner / Posca / Callout / Dimension vector stroke
+        // Clean continuous strokes (Ballpoint, Gel, Technical, Fineliner, Posca, Callout, Dimension, Snapped Shapes)
+        val saveCount = if (needsIsolation) {
+            openIsolatedStrokeLayer(canvas, points, predicted, (baseWidth * 1.5f).coerceAtLeast(10f), targetAlpha, useMultiply, layerBlendMode)
+        } else {
+            -1
+        }
         vectorStrokePaint.color = argb
-        vectorStrokePaint.alpha = alpha
+        vectorStrokePaint.alpha = if (saveCount >= 0) 255 else targetAlpha
         vectorStrokePaint.strokeWidth = baseWidth.coerceAtLeast(0.8f)
         vectorStrokePaint.xfermode = null
-        vectorStrokePaint.blendMode = toAndroidBlendMode(layerBlendMode)
+        vectorStrokePaint.blendMode = if (saveCount >= 0) BlendMode.SRC_OVER else toAndroidBlendMode(layerBlendMode)
         vectorStrokePaint.pathEffect = if (safeZoom >= 0.30f) lineStyleToEffect(params.lineStyle) else null
 
         val path = if (strokeId != null && predicted == null) {
             cachedStrokePaths.getOrPut(strokeId) { buildSmoothPath(points, straight = shapeType != ShapeType.FREEHAND) }
         } else {
-            reusablePath.apply {
-                reset()
-                moveTo(points[0].x, points[0].y)
-                for (i in 1 until points.size) lineTo(points[i].x, points[i].y)
-                if (predicted != null) lineTo(predicted.first, predicted.second)
-            }
+            buildSmoothPathInto(reusablePath, points, predicted, straight = shapeType != ShapeType.FREEHAND)
         }
         canvas.drawPath(path, vectorStrokePaint)
         vectorStrokePaint.pathEffect = null
+        if (saveCount >= 0) {
+            canvas.restoreToCount(saveCount)
+            strokeLayerPaint.xfermode = null
+        }
 
         var calls = 1
-        // Engineering Live Dimensioning (Cote Live): draw end ticks + exact mm/cm/in readout!
+        // Engineering Live Dimensioning (Cote Live)
         if (tool == BrushTool.DIMENSION_TOOL && points.size >= 2) {
             val p0 = points.first()
             val p1 = points.last()
@@ -307,6 +482,7 @@ class ProStrokeRenderer {
             if (dist >= 12f) {
                 val nx = -dy / dist * 8f
                 val ny = dx / dist * 8f
+                vectorStrokePaint.alpha = targetAlpha
                 canvas.drawLine(p0.x - nx, p0.y - ny, p0.x + nx, p0.y + ny, vectorStrokePaint)
                 canvas.drawLine(p1.x - nx, p1.y - ny, p1.x + nx, p1.y + ny, vectorStrokePaint)
                 val label = CadSnapEngine.formatDimensionLabel(dist, measurementUnit, scaleFactor)
@@ -318,6 +494,18 @@ class ProStrokeRenderer {
             }
         }
         return calls
+    }
+
+    private fun drawConvexPolygon(canvas: Canvas, poly: ConvexPolygonSegment, paint: Paint) {
+        if (poly.count < 3) return
+        segmentPath.reset()
+        segmentPath.fillType = Path.FillType.WINDING
+        segmentPath.moveTo(poly.xs[0], poly.ys[0])
+        for (i in 1 until poly.count) {
+            segmentPath.lineTo(poly.xs[i], poly.ys[i])
+        }
+        segmentPath.close()
+        canvas.drawPath(segmentPath, paint)
     }
 
     // =========================================================================
@@ -334,6 +522,7 @@ class ProStrokeRenderer {
         params: StrokeBrushParams,
         safeZoom: Float,
         layerBlendMode: BlendModeType,
+        alreadyResampled: Boolean,
     ): Int {
         val isCoarse = tool == BrushTool.CHARCOAL_PENCIL ||
             tool == BrushTool.COMPRESSED_CHARCOAL ||
@@ -344,40 +533,43 @@ class ProStrokeRenderer {
         shaderMatrix.setScale(grainScale, grainScale)
         shader.setLocalMatrix(shaderMatrix)
 
-        grainPaint.shader = shader
-        grainPaint.colorFilter = tintFilterFor(argb)
-        grainPaint.blendMode = toAndroidBlendMode(layerBlendMode)
-
         val hardnessDarkness = if (!isCoarse) params.hardness.darkness else 0.94f
         val baseAlpha = (params.opacity * hardnessDarkness).coerceIn(0.10f, 1f)
         val tiltSens = params.tiltSensitivity.coerceIn(0f, 1f)
 
-        // Low-zoom fast path: 1 cached draw call
-        if (safeZoom < 0.25f && strokeId != null && predicted == null) {
-            grainPaint.strokeWidth = baseWidth.coerceAtLeast(1.2f)
-            grainPaint.alpha = (baseAlpha * 255f).toInt().coerceIn(20, 255)
-            val path = cachedStrokePaths.getOrPut(strokeId) { buildSmoothPath(points, straight = true) }
-            canvas.drawPath(path, grainPaint)
-            return 1
-        }
-
         if (points.size == 1) {
+            grainPaint.shader = shader
+            grainPaint.colorFilter = tintFilterFor(argb)
+            grainPaint.blendMode = toAndroidBlendMode(layerBlendMode)
             grainPaint.strokeWidth = baseWidth.coerceAtLeast(1.4f)
             grainPaint.alpha = (baseAlpha * 255f).toInt().coerceIn(20, 255)
             canvas.drawPoint(points[0].x, points[0].y, grainPaint)
             return 1
         }
 
-        val drawPts = getOrResamplePoints(strokeId, points, baseWidth, spacingFactor = 0.22f, predicted = predicted)
+        val drawPts = getOrResamplePoints(strokeId, points, baseWidth, spacingFactor = 0.20f, alreadyResampled = alreadyResampled)
+        val saveCount = if (baseAlpha < 0.99f) {
+            openIsolatedStrokeLayer(
+                canvas, drawPts, predicted,
+                pad = (baseWidth * 3.0f).coerceAtLeast(18f),
+                alphaInt = (baseAlpha * 255f).toInt().coerceIn(20, 255),
+                useMultiply = false,
+                layerBlendMode = layerBlendMode,
+            )
+        } else {
+            -1
+        }
+
+        grainPaint.shader = shader
+        grainPaint.colorFilter = tintFilterFor(argb)
+        grainPaint.blendMode = if (saveCount >= 0) BlendMode.SRC_OVER else toAndroidBlendMode(layerBlendMode)
+
         var calls = 0
-        val step = if (drawPts.size > 380 && safeZoom < 0.5f) 2 else 1
-        var i = step
-        while (i < drawPts.size) {
-            val p0 = drawPts[i - step]
+        for (i in 1 until drawPts.size) {
+            val p0 = drawPts[i - 1]
             val p1 = drawPts[i]
             val pressure = p1.p.coerceIn(0.08f, 1f)
             val tiltRad = p1.tilt.coerceIn(0f, PI.toFloat() * 0.5f)
-            // Authentic side-of-lead Tilt Shading: widens up to 4.5x when tilted > 0.28 rad!
             val tiltSpread = if (tiltRad > 0.28f && tiltSens > 0.05f) {
                 val t = ((tiltRad - 0.28f) / 1.0f).coerceIn(0f, 1f)
                 1f + t * tiltSens * (if (isCoarse) 3.8f else 3.4f)
@@ -393,15 +585,23 @@ class ProStrokeRenderer {
 
             val pMod = (1f - params.pressureSensitivity * 0.5f) + params.pressureSensitivity * 0.85f * pressure
             grainPaint.strokeWidth = (baseWidth * pMod * tiltSpread).coerceAtLeast(1.0f)
-            grainPaint.alpha = (baseAlpha * (0.35f + 0.65f * pressure) * tiltDensityDrop * 255f).toInt().coerceIn(18, 255)
+            val segAlpha = if (saveCount >= 0) {
+                ((0.45f + 0.55f * pressure) * tiltDensityDrop * 255f).toInt().coerceIn(32, 255)
+            } else {
+                (baseAlpha * (0.35f + 0.65f * pressure) * tiltDensityDrop * 255f).toInt().coerceIn(18, 255)
+            }
+            grainPaint.alpha = segAlpha
             canvas.drawLine(p0.x, p0.y, p1.x, p1.y, grainPaint)
             calls++
-            i += step
         }
-        if (predicted != null) {
+        if (predicted != null && drawPts.isNotEmpty()) {
             val last = drawPts.last()
             canvas.drawLine(last.x, last.y, predicted.first, predicted.second, grainPaint)
             calls++
+        }
+        if (saveCount >= 0) {
+            canvas.restoreToCount(saveCount)
+            strokeLayerPaint.xfermode = null
         }
         return calls
     }
@@ -420,76 +620,41 @@ class ProStrokeRenderer {
         safeZoom: Float,
         layerBlendMode: BlendModeType,
         isDarkCanvas: Boolean,
+        alreadyResampled: Boolean,
     ): Int {
         val stamp = BrushTextureAtlas.wetPigmentStamp
         val wetness = params.wetness.coerceIn(0.1f, 1f)
         val sens = params.pressureSensitivity.coerceIn(0f, 1f)
-        val baseSpacing = params.spacing.coerceIn(0.10f, 0.35f)
-        val zoomCoarsen = if (safeZoom < 0.35f) (0.35f / safeZoom.coerceAtLeast(0.08f)).coerceAtMost(3.2f) else 1f
+        val baseSpacing = params.spacing.coerceIn(0.12f, 0.25f)
         val rngSeed = strokeId?.hashCode() ?: 17
 
-        // Smooth Catmull-Rom arc-length resampling (cached per finalized stroke) for 100% continuous fast sweeps
-        val resampled = getOrResamplePoints(strokeId, points, baseWidth, baseSpacing, predicted)
+        val resampled = getOrResamplePoints(strokeId, points, baseWidth, spacingFactor = baseSpacing, alreadyResampled = alreadyResampled)
 
-        // Compute tight stroke bounds for per-stroke offscreen saveLayer isolation:
-        // Prevents intra-stroke stamp overlap from crushing translucency into a solid dark block,
-        // while allowing a second stroke drawn over the first to layer naturally!
-        val pad = (baseWidth * 1.45f).coerceAtLeast(16f)
-        var minX = Float.POSITIVE_INFINITY
-        var minY = Float.POSITIVE_INFINITY
-        var maxX = Float.NEGATIVE_INFINITY
-        var maxY = Float.NEGATIVE_INFINITY
-        for (pt in resampled) {
-            if (pt.x < minX) minX = pt.x
-            if (pt.y < minY) minY = pt.y
-            if (pt.x > maxX) maxX = pt.x
-            if (pt.y > maxY) maxY = pt.y
-        }
-        if (predicted != null) {
-            if (predicted.first < minX) minX = predicted.first
-            if (predicted.second < minY) minY = predicted.second
-            if (predicted.first > maxX) maxX = predicted.first
-            if (predicted.second > maxY) maxY = predicted.second
-        }
-        strokeBoundsRect.set(minX - pad, minY - pad, maxX + pad, maxY + pad)
-
-        // Adaptive blending by canvas background luminance:
-        // - Light canvas (>0.5 lum): MULTIPLY for authentic pigment absorption on paper
-        // - Dark canvas (#0D0E12, <=0.5 lum): SRC_OVER with calibrated translucent alpha (0.45..0.85) so colors stay vivid!
+        val pad = (baseWidth * 1.8f).coerceAtLeast(18f)
         val strokeLayerOpacity = if (isDarkCanvas) {
-            (params.opacity * (0.46f + 0.39f * wetness)).coerceIn(0.28f, 0.85f)
+            (params.opacity * (0.48f + 0.37f * wetness)).coerceIn(0.28f, 0.85f)
         } else {
             (params.opacity * (0.55f + 0.35f * wetness)).coerceIn(0.25f, 0.90f)
         }
-        wetStrokeLayerPaint.alpha = (strokeLayerOpacity * 255f).toInt().coerceIn(24, 235)
-        if (!isDarkCanvas && layerBlendMode == BlendModeType.NORMAL) {
-            wetStrokeLayerPaint.xfermode = multiplyXfer
-        } else {
-            wetStrokeLayerPaint.xfermode = null
-            wetStrokeLayerPaint.blendMode = toAndroidBlendMode(layerBlendMode)
-        }
+        val targetAlpha = (strokeLayerOpacity * 255f).toInt().coerceIn(24, 235)
+        val useMultiply = !isDarkCanvas && layerBlendMode == BlendModeType.NORMAL
 
-        val saveCount = canvas.saveLayer(strokeBoundsRect, wetStrokeLayerPaint)
+        val saveCount = openIsolatedStrokeLayer(canvas, resampled, predicted, pad, targetAlpha, useMultiply, layerBlendMode)
         stampPaint.colorFilter = tintFilterFor(argb)
         stampPaint.xfermode = null
         stampPaint.blendMode = BlendMode.SRC_OVER
 
-        val calls = stampAlongStroke(
+        val calls = stampResampledContinuously(
             canvas = canvas,
-            stamp = stamp,
             points = resampled,
             predicted = predicted,
-            baseWidth = baseWidth,
-            spacingRatio = baseSpacing * zoomCoarsen,
-            maxStamps = if (safeZoom < 0.35f) 96 else 900,
         ) { x, y, progress, pressure, _, tangentRad, idx ->
             val startTaper = if (progress < 0.16f) (1f - params.taperStart) + params.taperStart * (progress / 0.16f) else 1f
             val endTaper = if (progress > 0.70f) (1f - params.taperEnd) + params.taperEnd * ((1f - progress) / 0.30f) else 1f
             val radius = (baseWidth * 0.54f * ((1f - sens) + sens * (0.30f + 1.10f * pressure)) * startTaper * endTaper).coerceAtLeast(2.0f)
-            // Inside the isolated stroke layer, stamps build soft marbled granulation & pigment edge pooling
-            val intraAlpha = ((0.30f + 0.42f * pressure) * (0.75f + 0.25f * wetness) * 255f).toInt().coerceIn(36, 210)
-            stampPaint.alpha = intraAlpha
-            val jitterDeg = (((rngSeed + idx * 31) and 0xFF) / 255f - 0.5f) * 32f
+            // Full-body uniform granulation inside isolated saveLayer -> zero dark joint seams on self-crossing!
+            stampPaint.alpha = 255
+            val jitterDeg = (((rngSeed + idx * 31) and 0xFF) / 255f - 0.5f) * 28f
             canvas.save()
             canvas.translate(x, y)
             canvas.rotate(Math.toDegrees(tangentRad.toDouble()).toFloat() + jitterDeg)
@@ -498,7 +663,7 @@ class ProStrokeRenderer {
             canvas.restore()
         }
         canvas.restoreToCount(saveCount)
-        wetStrokeLayerPaint.xfermode = null
+        strokeLayerPaint.xfermode = null
         return calls
     }
 
@@ -516,6 +681,7 @@ class ProStrokeRenderer {
         params: StrokeBrushParams,
         safeZoom: Float,
         layerBlendMode: BlendModeType,
+        alreadyResampled: Boolean,
     ): Int {
         val isNeon = tool == BrushTool.NEON_LIGHT_PEN
         val stamp = if (params.softness >= 0.55f || isNeon) {
@@ -524,47 +690,59 @@ class ProStrokeRenderer {
             BrushTextureAtlas.hardAirbrushStamp
         }
 
-        stampPaint.colorFilter = tintFilterFor(argb)
-        stampPaint.xfermode = if (isNeon) screenXfer else null
-        if (!isNeon) stampPaint.blendMode = toAndroidBlendMode(layerBlendMode)
-
         val flow = params.flow.coerceIn(0.05f, 1.0f)
         val sens = params.pressureSensitivity.coerceIn(0f, 1f)
-        val zoomCoarsen = if (safeZoom < 0.35f) (0.35f / safeZoom.coerceAtLeast(0.08f)).coerceAtMost(4f) else 1f
         val featherMult = if (isNeon) 1.35f else (0.70f + params.softness * 0.65f)
+        val resampled = getOrResamplePoints(strokeId, points, baseWidth * featherMult, spacingFactor = 0.20f, alreadyResampled = alreadyResampled)
 
-        val resampled = getOrResamplePoints(strokeId, points, baseWidth * featherMult, params.spacing.coerceIn(0.10f, 0.35f), predicted)
-        var calls = stampAlongStroke(
+        // Isolate translucent airbrush strokes in saveLayerAlpha so fast/slow passes never streak or blotch unevenly
+        val targetAlpha = (params.opacity * 255f).toInt().coerceIn(14, 255)
+        val saveCount = if (!isNeon && params.opacity < 0.995f) {
+            openIsolatedStrokeLayer(
+                canvas, resampled, predicted,
+                pad = (baseWidth * featherMult * 1.4f).coerceAtLeast(20f),
+                alphaInt = targetAlpha,
+                useMultiply = false,
+                layerBlendMode = layerBlendMode,
+            )
+        } else {
+            -1
+        }
+
+        stampPaint.colorFilter = tintFilterFor(argb)
+        stampPaint.xfermode = if (isNeon) screenXfer else null
+        if (!isNeon) stampPaint.blendMode = if (saveCount >= 0) BlendMode.SRC_OVER else toAndroidBlendMode(layerBlendMode)
+
+        var calls = stampResampledContinuously(
             canvas = canvas,
-            stamp = stamp,
             points = resampled,
             predicted = predicted,
-            baseWidth = baseWidth * featherMult,
-            spacingRatio = params.spacing.coerceIn(0.10f, 0.35f) * zoomCoarsen,
-            maxStamps = if (safeZoom < 0.35f) 96 else 900,
         ) { x, y, _, pressure, _, _, _ ->
             val radius = (baseWidth * 0.55f * featherMult * ((1f - sens * 0.45f) + sens * 0.75f * pressure)).coerceAtLeast(3f)
-            val a = (params.opacity * flow * (0.28f + 0.72f * pressure) * (if (isNeon) 0.55f else 0.42f) * 255f)
-                .toInt().coerceIn(8, 220)
+            val a = if (saveCount >= 0) {
+                (flow * (0.45f + 0.55f * pressure) * 255f).toInt().coerceIn(22, 255)
+            } else {
+                (params.opacity * flow * (0.28f + 0.72f * pressure) * (if (isNeon) 0.55f else 0.48f) * 255f)
+                    .toInt().coerceIn(10, 230)
+            }
             stampPaint.alpha = a
             reusableRect.set(x - radius, y - radius, x + radius, y + radius)
             canvas.drawBitmap(stamp, null, reusableRect, stampPaint)
         }
         stampPaint.xfermode = null
+        if (saveCount >= 0) {
+            canvas.restoreToCount(saveCount)
+            strokeLayerPaint.xfermode = null
+        }
 
-        // Neon Pen adds a bright white-hot inner core right down the centerline!
+        // Neon Pen white-hot inner core
         if (isNeon && points.size >= 2) {
             neonCorePaint.strokeWidth = (baseWidth * 0.24f).coerceAtLeast(1.8f)
             neonCorePaint.alpha = (params.opacity * 255f).toInt().coerceIn(80, 255)
             val path = if (strokeId != null && predicted == null) {
                 cachedStrokePaths.getOrPut("${strokeId}_core") { buildSmoothPath(points, straight = false) }
             } else {
-                reusablePath.apply {
-                    reset()
-                    moveTo(points[0].x, points[0].y)
-                    for (i in 1 until points.size) lineTo(points[i].x, points[i].y)
-                    if (predicted != null) lineTo(predicted.first, predicted.second)
-                }
+                buildSmoothPathInto(reusablePath, points, predicted, straight = false)
             }
             canvas.drawPath(path, neonCorePaint)
             calls++
@@ -586,37 +764,44 @@ class ProStrokeRenderer {
         params: StrokeBrushParams,
         safeZoom: Float,
         layerBlendMode: BlendModeType,
+        alreadyResampled: Boolean,
     ): Int {
         val isSmudge = tool == BrushTool.SMUDGE_BLEND
         val isSumi = tool == BrushTool.SUMI_INK_BRUSH
         val isKnife = tool == BrushTool.PALETTE_KNIFE
         val stamp = if (isSmudge && params.softness > 0.7f) BrushTextureAtlas.softGaussianStamp else BrushTextureAtlas.bristleStamp
-        stampPaint.colorFilter = tintFilterFor(argb)
-        stampPaint.xfermode = null
-        stampPaint.blendMode = toAndroidBlendMode(layerBlendMode)
-
         val sens = params.pressureSensitivity.coerceIn(0f, 1f)
-        val zoomCoarsen = if (safeZoom < 0.35f) (0.35f / safeZoom.coerceAtLeast(0.08f)).coerceAtMost(4f) else 1f
         val fixedAngleDeg = params.tipAngleDeg
 
-        val resampled = getOrResamplePoints(strokeId, points, baseWidth, params.spacing.coerceIn(0.10f, 0.28f), predicted)
-        return stampAlongStroke(
+        val resampled = getOrResamplePoints(strokeId, points, baseWidth, spacingFactor = params.spacing.coerceIn(0.12f, 0.24f), alreadyResampled = alreadyResampled)
+        val saveCount = if (params.opacity < 0.995f) {
+            openIsolatedStrokeLayer(
+                canvas, resampled, predicted,
+                pad = (baseWidth * 1.5f).coerceAtLeast(16f),
+                alphaInt = (params.opacity * 255f).toInt().coerceIn(18, 255),
+                useMultiply = false,
+                layerBlendMode = layerBlendMode,
+            )
+        } else {
+            -1
+        }
+
+        stampPaint.colorFilter = tintFilterFor(argb)
+        stampPaint.xfermode = null
+        stampPaint.blendMode = if (saveCount >= 0) BlendMode.SRC_OVER else toAndroidBlendMode(layerBlendMode)
+
+        val calls = stampResampledContinuously(
             canvas = canvas,
-            stamp = stamp,
             points = resampled,
             predicted = predicted,
-            baseWidth = baseWidth,
-            spacingRatio = params.spacing.coerceIn(0.10f, 0.28f) * zoomCoarsen,
-            maxStamps = if (safeZoom < 0.35f) 96 else 900,
         ) { x, y, progress, pressure, rotRad, tangentRad, _ ->
             val startTaper = if (progress < 0.14f) (1f - params.taperStart) + params.taperStart * (progress / 0.14f) else 1f
             val endTaper = if (progress > 0.70f) (1f - params.taperEnd) + params.taperEnd * ((1f - progress) / 0.30f) else 1f
             val rx = (baseWidth * 0.55f * ((1f - sens * 0.5f) + sens * 0.95f * pressure) * startTaper * endTaper).coerceAtLeast(1.8f)
             val ry = if (isKnife) (rx * 0.34f).coerceAtLeast(1.2f) else (rx * 0.62f).coerceAtLeast(1.4f)
-            // Sumi dry-brush effect: tapers opacity subtly toward tail like ink running dry on rice paper
             val dryMod = if (isSumi) (1f - progress * 0.35f) else 1f
-            val mixAlpha = if (isSmudge) params.colorMix.coerceIn(0.15f, 0.85f) * 0.48f else params.opacity * 0.68f
-            stampPaint.alpha = (mixAlpha * (0.45f + 0.55f * pressure) * dryMod * 255f).toInt().coerceIn(14, 240)
+            val mixAlpha = if (isSmudge) params.colorMix.coerceIn(0.15f, 0.85f) * 0.52f else 0.82f
+            stampPaint.alpha = (mixAlpha * (0.45f + 0.55f * pressure) * dryMod * 255f).toInt().coerceIn(18, 255)
             val angleDeg = if (abs(rotRad) > 0.02f) {
                 Math.toDegrees(rotRad.toDouble()).toFloat()
             } else if (isKnife) {
@@ -631,6 +816,11 @@ class ProStrokeRenderer {
             canvas.drawBitmap(stamp, null, reusableRect, stampPaint)
             canvas.restore()
         }
+        if (saveCount >= 0) {
+            canvas.restoreToCount(saveCount)
+            strokeLayerPaint.xfermode = null
+        }
+        return calls
     }
 
     // =========================================================================
@@ -647,8 +837,8 @@ class ProStrokeRenderer {
         params: StrokeBrushParams,
         safeZoom: Float,
         layerBlendMode: BlendModeType,
+        alreadyResampled: Boolean,
     ): Int {
-        // 6A. Technical dashed / dotted / centerline / construction lines
         if (tool == BrushTool.CONSTRUCTION_LINE || tool == BrushTool.DASHED_PEN) {
             vectorStrokePaint.color = argb
             vectorStrokePaint.alpha = (params.opacity * 255f).toInt().coerceIn(20, 255)
@@ -664,19 +854,13 @@ class ProStrokeRenderer {
             val path = if (strokeId != null && predicted == null) {
                 cachedStrokePaths.getOrPut(strokeId) { buildSmoothPath(points, straight = false) }
             } else {
-                reusablePath.apply {
-                    reset()
-                    moveTo(points[0].x, points[0].y)
-                    for (i in 1 until points.size) lineTo(points[i].x, points[i].y)
-                    if (predicted != null) lineTo(predicted.first, predicted.second)
-                }
+                buildSmoothPathInto(reusablePath, points, predicted, straight = false)
             }
             canvas.drawPath(path, vectorStrokePaint)
             vectorStrokePaint.pathEffect = null
             return 1
         }
 
-        // 6B. Parallel / Cross-Hatching Brush (draws crisp parallel angled hatch strokes along path)
         if (tool == BrushTool.HATCHING_PEN) {
             vectorStrokePaint.color = argb
             vectorStrokePaint.alpha = (params.opacity * 255f).toInt().coerceIn(25, 255)
@@ -688,23 +872,21 @@ class ProStrokeRenderer {
             val hy = sin(angRad) * (baseWidth * 0.55f)
             val stepWorld = (baseWidth * params.spacing.coerceIn(0.22f, 0.70f)).coerceAtLeast(4.5f)
             var calls = 0
-            var accum = 0f
+            var accum = stepWorld
             for (i in 1 until points.size) {
                 val p0 = points[i - 1]
                 val p1 = points[i]
                 val seg = hypot(p1.x - p0.x, p1.y - p0.y)
                 accum += seg
                 if (accum >= stepWorld) {
-                    accum = 0f
+                    accum -= stepWorld
                     canvas.drawLine(p1.x - hx, p1.y - hy, p1.x + hx, p1.y + hy, vectorStrokePaint)
                     calls++
-                    if (calls >= 140) break
                 }
             }
             return calls.coerceAtLeast(1)
         }
 
-        // 6C. Halftone / Screentone Brush (crisp manga dot pattern via BitmapShader)
         if (tool == BrushTool.HALFTONE_BRUSH) {
             val dotScale = (1.5f - params.grain * 0.8f).coerceIn(0.55f, 1.8f)
             shaderMatrix.setScale(dotScale, dotScale)
@@ -717,35 +899,25 @@ class ProStrokeRenderer {
             val path = if (strokeId != null && predicted == null) {
                 cachedStrokePaths.getOrPut(strokeId) { buildSmoothPath(points, straight = false) }
             } else {
-                reusablePath.apply {
-                    reset()
-                    moveTo(points[0].x, points[0].y)
-                    for (i in 1 until points.size) lineTo(points[i].x, points[i].y)
-                    if (predicted != null) lineTo(predicted.first, predicted.second)
-                }
+                buildSmoothPathInto(reusablePath, points, predicted, straight = false)
             }
             canvas.drawPath(path, grainPaint)
             return 1
         }
 
-        // 6D. Noise Shading & Stippling / Splatter (deterministic seeded scatter)
+        // Noise Shading & Stippling / Splatter (deterministic seeded scatter)
         val stamp = BrushTextureAtlas.stippleStamp
         stampPaint.colorFilter = tintFilterFor(argb)
         stampPaint.xfermode = null
         stampPaint.blendMode = toAndroidBlendMode(layerBlendMode)
         val scatterAmp = params.scatter.coerceIn(0f, 1f) * baseWidth * 0.85f
         val rng = Random(strokeId?.hashCode() ?: 42)
-        val zoomCoarsen = if (safeZoom < 0.35f) (0.35f / safeZoom.coerceAtLeast(0.08f)).coerceAtMost(4f) else 1f
+        val resampled = getOrResamplePoints(strokeId, points, baseWidth, spacingFactor = params.spacing.coerceIn(0.18f, 0.35f), alreadyResampled = alreadyResampled)
 
-        val resampled = getOrResamplePoints(strokeId, points, baseWidth, params.spacing.coerceIn(0.16f, 0.45f), predicted)
-        return stampAlongStroke(
+        return stampResampledContinuously(
             canvas = canvas,
-            stamp = stamp,
             points = resampled,
             predicted = predicted,
-            baseWidth = baseWidth,
-            spacingRatio = params.spacing.coerceIn(0.16f, 0.45f) * zoomCoarsen,
-            maxStamps = if (safeZoom < 0.35f) 80 else 650,
         ) { x, y, _, pressure, _, _, _ ->
             val ox = (rng.nextFloat() - 0.5f) * 2f * scatterAmp
             val oy = (rng.nextFloat() - 0.5f) * 2f * scatterAmp
@@ -761,72 +933,47 @@ class ProStrokeRenderer {
         }
     }
 
-    private inline fun stampAlongStroke(
+    /**
+     * Stamps directly at every continuously resampled point — ZERO artificial 900-stamp cap
+     * so long fast sweeps across the entire screen NEVER turn dotted or broken!
+     */
+    private inline fun stampResampledContinuously(
         canvas: Canvas,
-        stamp: Bitmap,
         points: List<StrokePoint>,
         predicted: Pair<Float, Float>?,
-        baseWidth: Float,
-        spacingRatio: Float,
-        maxStamps: Int,
         drawStamp: (x: Float, y: Float, progress: Float, pressure: Float, rotRad: Float, tangentRad: Float, idx: Int) -> Unit,
     ): Int {
-        if (points.size == 1) {
+        val n = points.size
+        if (n == 0) return 0
+        if (n == 1) {
             val p = points[0]
             drawStamp(p.x, p.y, 0.5f, p.p, p.rot, 0f, 0)
             return 1
         }
-        var totalLen = 0f
-        for (i in 1 until points.size) {
-            totalLen += hypot(points[i].x - points[i - 1].x, points[i].y - points[i - 1].y)
-        }
-        val minStep = (totalLen / maxStamps.coerceAtLeast(1)).coerceAtLeast(1.2f)
-        val step = (baseWidth * spacingRatio).coerceIn(1.2f, 6.0f).coerceAtLeast(minStep)
-
+        val denom = (n - 1).coerceAtLeast(1).toFloat()
         var calls = 0
-        var distSinceLast = step
-        var traveled = 0f
-        val safeTotal = totalLen.coerceAtLeast(1f)
-
-        for (i in 1 until points.size) {
-            val p0 = points[i - 1]
-            val p1 = points[i]
-            val dx = p1.x - p0.x
-            val dy = p1.y - p0.y
-            val segLen = hypot(dx, dy)
-            if (segLen < 0.05f) continue
-            val tangent = atan2(dy.toDouble(), dx.toDouble()).toFloat()
-
-            var d = step - distSinceLast
-            if (d < 0f) d = 0f
-            while (d <= segLen && calls < maxStamps) {
-                val frac = (d / segLen).coerceIn(0f, 1f)
-                val sx = p0.x + dx * frac
-                val sy = p0.y + dy * frac
-                val sp = p0.p + (p1.p - p0.p) * frac
-                val sr = p0.rot + (p1.rot - p0.rot) * frac
-                val prog = ((traveled + d) / safeTotal).coerceIn(0f, 1f)
-                drawStamp(sx, sy, prog, sp, sr, tangent, calls)
-                calls++
-                d += step
-            }
-            distSinceLast = segLen - (d - step)
-            traveled += segLen
-            if (calls >= maxStamps) break
-        }
-        if (predicted != null && calls < maxStamps) {
-            val last = points.last()
-            val tangent = atan2((predicted.second - last.y).toDouble(), (predicted.first - last.x).toDouble()).toFloat()
-            drawStamp(predicted.first, predicted.second, 1f, last.p, last.rot, tangent, calls)
+        for (i in 0 until n) {
+            val pt = points[i]
+            val prev = points[(i - 1).coerceAtLeast(0)]
+            val next = points[(i + 1).coerceAtMost(n - 1)]
+            val tangent = atan2((next.y - prev.y).toDouble(), (next.x - prev.x).toDouble()).toFloat()
+            drawStamp(pt.x, pt.y, i / denom, pt.p, pt.rot, tangent, i)
             calls++
         }
-        return calls.coerceAtLeast(1)
+        if (predicted != null) {
+            val last = points.last()
+            val tangent = atan2((predicted.second - last.y).toDouble(), (predicted.first - last.x).toDouble()).toFloat()
+            drawStamp(predicted.first, predicted.second, 1f, last.p, last.rot, tangent, n)
+            calls++
+        }
+        return calls
     }
 
     private fun getOrBuildPolygonPath(strokeId: String?, points: List<StrokePoint>): Path {
         return if (strokeId != null) {
             cachedStrokePaths.getOrPut(strokeId) {
                 Path().apply {
+                    fillType = Path.FillType.WINDING
                     moveTo(points[0].x, points[0].y)
                     for (i in 1 until points.size) lineTo(points[i].x, points[i].y)
                     close()
@@ -835,6 +982,7 @@ class ProStrokeRenderer {
         } else {
             reusablePath.apply {
                 reset()
+                fillType = Path.FillType.WINDING
                 moveTo(points[0].x, points[0].y)
                 for (i in 1 until points.size) lineTo(points[i].x, points[i].y)
                 close()
@@ -842,38 +990,17 @@ class ProStrokeRenderer {
         }
     }
 
-    private fun buildRibbonPath(points: List<StrokePoint>, baseWidth: Float, params: StrokeBrushParams, tool: BrushTool): Path =
-        buildRibbonPathInto(Path(), points, baseWidth, params, tool)
+    private fun buildSmoothPath(points: List<StrokePoint>, straight: Boolean): Path =
+        buildSmoothPathInto(Path(), points, predicted = null, straight = straight)
 
-    private fun buildRibbonPathInto(
+    private fun buildSmoothPathInto(
         target: Path,
         points: List<StrokePoint>,
-        baseWidth: Float,
-        params: StrokeBrushParams,
-        tool: BrushTool,
-    ): Path {
-        target.reset()
-        val edges = ProBrushEngine.buildVariableWidthRibbon(points, baseWidth, params, tool)
-        if (edges.size < 2) return target
-        target.moveTo(edges[0].leftX, edges[0].leftY)
-        for (i in 1 until edges.size) {
-            val prev = edges[i - 1]
-            val curr = edges[i]
-            target.quadTo(prev.leftX, prev.leftY, (prev.leftX + curr.leftX) * 0.5f, (prev.leftY + curr.leftY) * 0.5f)
-        }
-        target.lineTo(edges.last().leftX, edges.last().leftY)
-        target.lineTo(edges.last().rightX, edges.last().rightY)
-        for (i in edges.size - 2 downTo 0) {
-            val prev = edges[i + 1]
-            val curr = edges[i]
-            target.quadTo(prev.rightX, prev.rightY, (prev.rightX + curr.rightX) * 0.5f, (prev.rightY + curr.rightY) * 0.5f)
-        }
-        target.lineTo(edges[0].rightX, edges[0].rightY)
-        target.close()
-        return target
-    }
-
-    private fun buildSmoothPath(points: List<StrokePoint>, straight: Boolean): Path = Path().apply {
+        predicted: Pair<Float, Float>?,
+        straight: Boolean,
+    ): Path = target.apply {
+        reset()
+        fillType = Path.FillType.WINDING
         moveTo(points[0].x, points[0].y)
         if (straight) {
             for (i in 1 until points.size) lineTo(points[i].x, points[i].y)
@@ -885,6 +1012,7 @@ class ProStrokeRenderer {
             }
             lineTo(points.last().x, points.last().y)
         }
+        if (predicted != null) lineTo(predicted.first, predicted.second)
     }
 
     private fun lineStyleToEffect(style: LineStyleType): DashPathEffect? = when (style) {
@@ -988,7 +1116,6 @@ class LiveBrushPreviewView(context: Context) : View(context) {
         val cfg = previewConfig
         val tiltForPreview = if (cfg.params.tiltSensitivity > 0.4f) 0.72f else 0.12f
         val pts = ProBrushEngine.generatePreviewSCurvePoints(w, h, sampleCount = 56, tiltRadians = tiltForPreview)
-        // Scale preview width cleanly so even 80px watercolor fits nicely inside the preview card
         val displayWidth = cfg.thickness.coerceIn(1.5f, (h * 0.42f).coerceAtLeast(14f))
         renderer.renderStroke(
             canvas = canvas,

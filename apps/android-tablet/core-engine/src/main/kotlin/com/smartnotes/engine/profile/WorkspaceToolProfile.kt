@@ -58,7 +58,8 @@ data class WorkspaceToolProfile(
     fun supportsTool(tool: BrushTool): Boolean =
         tools.any { it.tool == tool } ||
             defaultDockSlots.contains(tool) ||
-            (tool == BrushTool.ERASER_PARTIAL && tools.any { it.tool == BrushTool.ERASER_STROKE || it.tool == BrushTool.KNEADED_ERASER }) ||
+            ((tool == BrushTool.ERASER_PARTIAL || tool == BrushTool.ERASER_STROKE || tool == BrushTool.KNEADED_ERASER) &&
+                tools.any { it.tool == BrushTool.ERASER_PARTIAL || it.tool == BrushTool.ERASER_STROKE || it.tool == BrushTool.KNEADED_ERASER }) ||
             isExtraLibraryBrushAllowed(tool)
 
     private fun isExtraLibraryBrushAllowed(tool: BrushTool): Boolean = when (mode) {
@@ -104,7 +105,7 @@ data class WorkspaceToolProfile(
                     BrushTool.BALLPOINT_PEN,
                     BrushTool.FOUNTAIN_PEN,
                     BrushTool.HIGHLIGHTER,
-                    BrushTool.ERASER_STROKE,
+                    BrushTool.ERASER_PARTIAL,
                     BrushTool.SEMANTIC_LASSO,
                     BrushTool.SMART_TAPE,
                 ),
@@ -114,7 +115,7 @@ data class WorkspaceToolProfile(
                     ToolDescriptor(BrushTool.BALLPOINT_PEN, "Pix", "Ballpoint", "🖊"),
                     ToolDescriptor(BrushTool.TECHNICAL_PEN, "Monoline", "Monoline", "📏"),
                     ToolDescriptor(BrushTool.HIGHLIGHTER, "Marker", "Highlighter", "🖍"),
-                    ToolDescriptor(BrushTool.ERASER_STROKE, "Gumă", "Eraser", "⌫"),
+                    ToolDescriptor(BrushTool.ERASER_PARTIAL, "Gumă", "Eraser", "⌫"),
                     ToolDescriptor(BrushTool.TEXT_TOOL, "Text", "Text", "T"),
                     ToolDescriptor(BrushTool.SEMANTIC_LASSO, "Lasso", "Lasso", "◯"),
                     ToolDescriptor(BrushTool.SMART_TAPE, "Bandă", "Tape", "▭"),
@@ -131,7 +132,7 @@ data class WorkspaceToolProfile(
                 radialSlots = listOf(
                     RadialSlot("Stilou", "Fountain", tool = BrushTool.FOUNTAIN_PEN),
                     RadialSlot("Marker", "Highlight", tool = BrushTool.HIGHLIGHTER),
-                    RadialSlot("Gumă", "Eraser", tool = BrushTool.ERASER_STROKE),
+                    RadialSlot("Gumă", "Eraser", tool = BrushTool.ERASER_PARTIAL),
                     RadialSlot("Bandă", "Tape", tool = BrushTool.SMART_TAPE),
                     RadialSlot("Math fx", "Math fx", actionId = "math"),
                     RadialSlot("Culori", "Colors", actionId = "colors"),
@@ -153,7 +154,7 @@ data class WorkspaceToolProfile(
                         BrushTool.FINELINER,
                         BrushTool.ALCOHOL_MARKER,
                         BrushTool.WATERCOLOR_BRUSH,
-                        BrushTool.KNEADED_ERASER,
+                        BrushTool.ERASER_PARTIAL,
                         BrushTool.SEMANTIC_LASSO,
                     ),
                     tools = listOf(
@@ -193,7 +194,7 @@ data class WorkspaceToolProfile(
                         BrushTool.CONSTRUCTION_LINE,
                         BrushTool.DASHED_PEN,
                         BrushTool.HIGHLIGHTER,
-                        BrushTool.ERASER_STROKE,
+                        BrushTool.ERASER_PARTIAL,
                         BrushTool.DIMENSION_TOOL,
                         BrushTool.SEMANTIC_LASSO,
                     ),
@@ -202,7 +203,7 @@ data class WorkspaceToolProfile(
                         ToolDescriptor(BrushTool.TECHNICAL_PEN, "Tehnic", "Technical", "✒"),
                         ToolDescriptor(BrushTool.CONSTRUCTION_LINE, "Constr.", "Constr.", "┄"),
                         ToolDescriptor(BrushTool.CALLOUT_ARROW, "Săgeată", "Callout", "↗"),
-                        ToolDescriptor(BrushTool.ERASER_STROKE, "Gumă", "Eraser", "⌫"),
+                        ToolDescriptor(BrushTool.ERASER_PARTIAL, "Gumă", "Eraser", "⌫"),
                         ToolDescriptor(BrushTool.SEMANTIC_LASSO, "Lasso", "Lasso", "◯"),
                     ),
                     capabilities = setOf(
@@ -237,7 +238,7 @@ data class WorkspaceToolProfile(
                     BrushTool.OIL_IMPASTO,
                     BrushTool.AIRBRUSH,
                     BrushTool.SMUDGE_BLEND,
-                    BrushTool.ERASER_STROKE,
+                    BrushTool.ERASER_PARTIAL,
                 ),
                 tools = listOf(
                     ToolDescriptor(BrushTool.HAND_PAN, "Mută", "Pan", "✋"),
@@ -249,7 +250,7 @@ data class WorkspaceToolProfile(
                     ToolDescriptor(BrushTool.SMUDGE_BLEND, "Smudge", "Smudge", "👆"),
                     ToolDescriptor(BrushTool.FLOOD_FILL, "Fill", "ColorDrop", "🪣"),
                     ToolDescriptor(BrushTool.BEZIER_PEN, "Bézier", "Bézier", "⌒"),
-                    ToolDescriptor(BrushTool.ERASER_STROKE, "Gumă", "Eraser", "⌫"),
+                    ToolDescriptor(BrushTool.ERASER_PARTIAL, "Gumă", "Eraser", "⌫"),
                     ToolDescriptor(BrushTool.SEMANTIC_LASSO, "Selecție", "Select", "◯"),
                 ),
                 capabilities = setOf(
@@ -265,7 +266,7 @@ data class WorkspaceToolProfile(
                     RadialSlot("G-Pen", "G-Pen", tool = BrushTool.INKING_GPEN),
                     RadialSlot("Acuarelă", "Water", tool = BrushTool.WATERCOLOR_BRUSH),
                     RadialSlot("Smudge", "Smudge", tool = BrushTool.SMUDGE_BLEND),
-                    RadialSlot("Gumă", "Eraser", tool = BrushTool.ERASER_STROKE),
+                    RadialSlot("Gumă", "Eraser", tool = BrushTool.ERASER_PARTIAL),
                     RadialSlot("Layere", "Layers", actionId = "layers"),
                     RadialSlot("Culori", "Colors", actionId = "colors"),
                 ),

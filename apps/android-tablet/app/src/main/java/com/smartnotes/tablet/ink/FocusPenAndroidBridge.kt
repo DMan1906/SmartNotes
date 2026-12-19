@@ -35,10 +35,14 @@ class FocusPenAndroidBridge(
         val idx = event.actionIndex
         val toolType = event.getToolType(idx)
         val kind = mapToolType(toolType)
+        val isCanceledFlag = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            (event.flags and MotionEvent.FLAG_CANCELED) != 0
         val phase = when (event.actionMasked) {
-            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> PointerPhase.DOWN
+            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN ->
+                if (isCanceledFlag) PointerPhase.CANCEL else PointerPhase.DOWN
             MotionEvent.ACTION_MOVE -> PointerPhase.MOVE
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> PointerPhase.UP
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP ->
+                if (isCanceledFlag) PointerPhase.CANCEL else PointerPhase.UP
             MotionEvent.ACTION_CANCEL -> PointerPhase.CANCEL
             else -> return emptyList()
         }

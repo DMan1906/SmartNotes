@@ -399,6 +399,14 @@ private fun SmartNotesEditorScreen(
                         onPenActions = viewModel::handlePenActions,
                         onEyedropperSampled = viewModel::onEyedropperSampled,
                         onLassoSelectionChanged = { sIds, lIds, aIds -> viewModel.setLassoSelection(sIds, lIds, aIds) },
+                        onLassoTransformCommitted = { sIds, lIds, aIds, transform ->
+                            viewModel.commitLassoTransform(sIds, lIds, aIds, transform)
+                        },
+                        strokeLookup = viewModel::getStrokeById,
+                        onEraseSessionStarted = viewModel::beginEraseSession,
+                        onEraseStep = { wx, wy, radius, tool -> viewModel.applyLiveEraseStep(wx, wy, radius, tool) },
+                        onEraseSessionCommitted = viewModel::commitEraseSession,
+                        onEraseSessionCanceled = viewModel::cancelEraseSession,
                         onSmartTapeCreated = viewModel::createSmartTape,
                         onSmartTapeTapped = viewModel::toggleSmartTape,
                         onSmartTapeLongPressed = viewModel::showSmartTapeContextMenu,
@@ -438,6 +446,7 @@ private fun SmartNotesEditorScreen(
                     view.isDarkMode = state.isDarkMode
                     view.selectedStrokeIds = state.selectedStrokeIds
                     view.selectedMathLabelId = state.selectedMathLabelId
+                    view.selectedMathLabelIds = state.selectedMathLabelIds
                     view.selectedAiCardId = state.selectedAiCardId
                     view.selectedAiCardIds = state.selectedAiCardIds
                     view.smartTapes = if (state.mode == DocumentMode.NOTEBOOK) state.smartTapes else emptyList()
@@ -445,6 +454,7 @@ private fun SmartNotesEditorScreen(
                     view.pinnedAiCards = state.pinnedAiCards
                     view.importedPdfPath = state.importedFilePath
                     view.applyExternalViewport(state.viewport)
+                    view.applyCacheMutation(state.lastCacheMutation)
                     @Suppress("UNUSED_VARIABLE")
                     val rev = state.renderRevision
                     view.updateSceneContent(state.layers, viewModel.strokeRTree)
@@ -498,6 +508,8 @@ private fun SmartNotesEditorScreen(
                         supportsMath = profile.hasCapability(WorkspaceCapability.MATH_FX),
                         onDuplicate = viewModel::duplicateSelectedStrokes,
                         onRecolor = viewModel::recolorSelectedStrokes,
+                        onFlipHorizontal = viewModel::flipSelectedHorizontal,
+                        onFlipVertical = viewModel::flipSelectedVertical,
                         onDelete = viewModel::deleteSelectedStrokes,
                         onExplain = viewModel::toggleAiDialog,
                         onCalculateMath = viewModel::calculateSelectedLassoStrokes,
