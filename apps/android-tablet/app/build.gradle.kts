@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -24,9 +26,14 @@ android {
         }
     }
 
+    val localKeystoreProps = Properties().apply {
+        val f = rootProject.file("keystore.properties")
+        if (f.isFile) f.inputStream().use { load(it) }
+    }
     val releaseKeystorePath = System.getenv("SMARTNOTES_KEYSTORE_PATH")
         ?.takeIf { it.isNotBlank() }
         ?: (project.findProperty("SMARTNOTES_KEYSTORE_PATH") as String?)?.takeIf { it.isNotBlank() }
+        ?: localKeystoreProps.getProperty("storeFile")?.takeIf { it.isNotBlank() }
     val releaseKeystoreFile = releaseKeystorePath?.let { file(it) }?.takeIf { it.isFile }
 
     signingConfigs {
@@ -34,11 +41,14 @@ android {
             create("release") {
                 storeFile = releaseKeystoreFile
                 storePassword = System.getenv("SMARTNOTES_KEYSTORE_PASSWORD")
-                    ?: (project.findProperty("SMARTNOTES_KEYSTORE_PASSWORD") as String?) ?: ""
+                    ?: (project.findProperty("SMARTNOTES_KEYSTORE_PASSWORD") as String?)
+                    ?: localKeystoreProps.getProperty("storePassword") ?: ""
                 keyAlias = System.getenv("SMARTNOTES_KEY_ALIAS")
-                    ?: (project.findProperty("SMARTNOTES_KEY_ALIAS") as String?) ?: ""
+                    ?: (project.findProperty("SMARTNOTES_KEY_ALIAS") as String?)
+                    ?: localKeystoreProps.getProperty("keyAlias") ?: ""
                 keyPassword = System.getenv("SMARTNOTES_KEY_PASSWORD")
-                    ?: (project.findProperty("SMARTNOTES_KEY_PASSWORD") as String?) ?: ""
+                    ?: (project.findProperty("SMARTNOTES_KEY_PASSWORD") as String?)
+                    ?: localKeystoreProps.getProperty("keyPassword") ?: ""
             }
         }
     }

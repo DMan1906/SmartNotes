@@ -26,6 +26,8 @@ apps/android-tablet/core-engine/build/
 *.aab
 *.jks
 *.keystore
+*.b64
+keystore.properties
 
 # Local secrets & storage
 .env
