@@ -457,6 +457,7 @@ private fun SmartNotesEditorScreen(
                             viewModel.commitLassoTransform(sIds, lIds, aIds, transform)
                         },
                         strokeLookup = viewModel::getStrokeById,
+                        attachedMasksLookup = viewModel::getAttachedEraserMasks,
                         onEraseSessionStarted = viewModel::beginEraseSession,
                         onEraseStep = { wx, wy, radius, tool -> viewModel.applyLiveEraseStep(wx, wy, radius, tool) },
                         onErasePathCommitted = viewModel::commitTwoPhaseErasePath,

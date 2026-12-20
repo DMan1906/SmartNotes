@@ -139,7 +139,7 @@ class TiledCanvasCache(
                     val key = TileCoordKey(stroke.layerId, lodBucket, tx, ty)
                     val wasEmpty = emptyTileKeys.remove(key)
                     var bmp = tileLru.get(key)
-                    if (bmp == null && wasEmpty) {
+                    if (bmp == null && wasEmpty && !stroke.isEraserMask) {
                         // Allocate fresh tile and draw ONLY this new stroke immediately (true O(1) commit!)
                         bmp = Bitmap.createBitmap(
                             TileGridMath.TILE_SIZE_PX,
@@ -155,22 +155,32 @@ class TiledCanvasCache(
                     tileCanvas.save()
                     tileCanvas.scale(pxPerWorld, pxPerWorld)
                     tileCanvas.translate(-tileBox.minX, -tileBox.minY)
-                    strokeRenderer.renderStroke(
-                        canvas = tileCanvas,
-                        strokeId = stroke.strokeId,
-                        points = stroke.points,
-                        predicted = null,
-                        tool = stroke.tool,
-                        colorHex = stroke.color,
-                        baseWidth = stroke.baseWidth,
-                        rawParams = stroke.brushParams,
-                        shapeType = stroke.shapeType,
-                        safeZoom = pxPerWorld,
-                        layerBlendMode = BlendModeType.NORMAL,
-                        measurementUnit = measurementUnit,
-                        scaleFactor = scaleFactor,
-                        isDarkCanvas = isDarkCanvas,
-                    )
+                    if (stroke.isEraserMask) {
+                        strokeRenderer.renderEraserMaskStroke(
+                            canvas = tileCanvas,
+                            strokeId = stroke.strokeId,
+                            points = stroke.points,
+                            baseWidth = stroke.baseWidth,
+                            softness = stroke.eraserSoftness,
+                        )
+                    } else {
+                        strokeRenderer.renderStroke(
+                            canvas = tileCanvas,
+                            strokeId = stroke.strokeId,
+                            points = stroke.points,
+                            predicted = null,
+                            tool = stroke.tool,
+                            colorHex = stroke.color,
+                            baseWidth = stroke.baseWidth,
+                            rawParams = stroke.brushParams,
+                            shapeType = stroke.shapeType,
+                            safeZoom = pxPerWorld,
+                            layerBlendMode = BlendModeType.NORMAL,
+                            measurementUnit = measurementUnit,
+                            scaleFactor = scaleFactor,
+                            isDarkCanvas = isDarkCanvas,
+                        )
+                    }
                     tileCanvas.restore()
                     tileCanvas.setBitmap(null)
                 }
@@ -394,8 +404,8 @@ class TiledCanvasCache(
         }
         if (reusableLayerStrokes.isEmpty()) return null
 
-        // Maintain deterministic chronological draw order (oldest first, newest on top)
-        reusableLayerStrokes.sortBy { it.createdAt }
+        // Maintain deterministic chronological draw order strictly by orderIndex ASC (so EraserMasks erase ONLY prior strokes!)
+        reusableLayerStrokes.sortWith(compareBy<VectorStroke> { it.orderIndex }.thenBy { it.createdAt })
 
         val bmp = Bitmap.createBitmap(
             TileGridMath.TILE_SIZE_PX,
@@ -409,22 +419,32 @@ class TiledCanvasCache(
         tileCanvas.translate(-tileBox.minX, -tileBox.minY)
         for (i in reusableLayerStrokes.indices) {
             val s = reusableLayerStrokes[i]
-            strokeRenderer.renderStroke(
-                canvas = tileCanvas,
-                strokeId = s.strokeId,
-                points = s.points,
-                predicted = null,
-                tool = s.tool,
-                colorHex = s.color,
-                baseWidth = s.baseWidth,
-                rawParams = s.brushParams,
-                shapeType = s.shapeType,
-                safeZoom = pxPerWorld,
-                layerBlendMode = BlendModeType.NORMAL,
-                measurementUnit = measurementUnit,
-                scaleFactor = scaleFactor,
-                isDarkCanvas = isDarkCanvas,
-            )
+            if (s.isEraserMask) {
+                strokeRenderer.renderEraserMaskStroke(
+                    canvas = tileCanvas,
+                    strokeId = s.strokeId,
+                    points = s.points,
+                    baseWidth = s.baseWidth,
+                    softness = s.eraserSoftness,
+                )
+            } else {
+                strokeRenderer.renderStroke(
+                    canvas = tileCanvas,
+                    strokeId = s.strokeId,
+                    points = s.points,
+                    predicted = null,
+                    tool = s.tool,
+                    colorHex = s.color,
+                    baseWidth = s.baseWidth,
+                    rawParams = s.brushParams,
+                    shapeType = s.shapeType,
+                    safeZoom = pxPerWorld,
+                    layerBlendMode = BlendModeType.NORMAL,
+                    measurementUnit = measurementUnit,
+                    scaleFactor = scaleFactor,
+                    isDarkCanvas = isDarkCanvas,
+                )
+            }
         }
         tileCanvas.restore()
         tileCanvas.setBitmap(null)

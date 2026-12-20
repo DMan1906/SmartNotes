@@ -493,11 +493,44 @@ class LassoSelectionController(
                 pt.copy(x = fx, y = fy, rot = pt.rot + rotRad)
             }
             val newWidth = (stroke.baseWidth * transform.uniformWidthScale).coerceIn(0.5f, 300f)
+            val newBbox = if (stroke.isEraserMask) {
+                BoundingBox.fromPoints(bakedPoints).expandBy(newWidth * 0.5f)
+            } else {
+                BoundingBox.fromPoints(bakedPoints)
+            }
             return stroke.copy(
                 baseWidth = newWidth,
                 points = bakedPoints,
-                bbox = BoundingBox.fromPoints(bakedPoints),
+                bbox = newBbox,
             )
+        }
+
+        /**
+         * Finds all non-destructive `EraserMask` strokes on the same layer that were drawn AFTER
+         * any stroke in [selectedStrokes] (`mask.orderIndex > s.orderIndex`) and whose bounding box
+         * intersects that stroke. Used so Lasso Move / Scale / Rotate preserves curved eraser cutouts!
+         */
+        fun findAttachedLocalMasks(
+            selectedStrokes: List<VectorStroke>,
+            allDocumentStrokes: Collection<VectorStroke>,
+        ): List<VectorStroke> {
+            if (selectedStrokes.isEmpty()) return emptyList()
+            val out = LinkedHashMap<String, VectorStroke>()
+            for (candidate in allDocumentStrokes) {
+                if (!candidate.isEraserMask) continue
+                val maskBox = candidate.bbox.expandBy((candidate.baseWidth * 0.5f).coerceAtLeast(4f))
+                for (sel in selectedStrokes) {
+                    if (sel.isEraserMask) continue
+                    if (candidate.layerId != sel.layerId) continue
+                    if (candidate.orderIndex <= sel.orderIndex) continue
+                    val selBox = sel.bbox.expandBy((sel.baseWidth * 0.5f).coerceAtLeast(4f))
+                    if (maskBox.intersects(selBox)) {
+                        out[candidate.strokeId] = candidate
+                        break
+                    }
+                }
+            }
+            return out.values.sortedWith(compareBy<VectorStroke> { it.orderIndex }.thenBy { it.createdAt })
         }
     }
 }

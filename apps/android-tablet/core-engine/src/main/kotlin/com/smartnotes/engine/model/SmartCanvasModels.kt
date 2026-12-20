@@ -274,6 +274,9 @@ data class VectorStroke(
     val pageIndex: Int? = null,
     @SerialName("shape_type") val shapeType: ShapeType = ShapeType.FREEHAND,
     @SerialName("brush_params") val brushParams: StrokeBrushParams? = null,
+    @SerialName("is_eraser_mask") val isEraserMask: Boolean = false,
+    @SerialName("eraser_softness") val eraserSoftness: Float = 0f,
+    @SerialName("order_index") val orderIndex: Long = createdAt,
 ) {
     val isSharpPolygon: Boolean
         get() = shapeType == ShapeType.TRIANGLE ||

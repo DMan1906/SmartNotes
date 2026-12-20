@@ -94,6 +94,27 @@ data class CanvasPerfMetrics(
     val drawCalls: Int = 1,
 )
 
+enum class CursorSource {
+    NONE,
+    HOVER,
+    TOUCH_ACTIVE,
+}
+
+/**
+ * Single unified cursor state preventing duplicate hover + active-touch eraser rings.
+ * While `TOUCH_ACTIVE`, hover cursor updates are strictly ignored; on UP / CANCEL / HOVER_EXIT,
+ * `visible` resets to `false` so zero ghost rings remain on screen.
+ */
+data class ActiveCursorState(
+    val screenX: Float = 0f,
+    val screenY: Float = 0f,
+    val radiusPx: Float = 12f,
+    val visible: Boolean = false,
+    val isEraser: Boolean = false,
+    val orientationRadians: Float = 0f,
+    val source: CursorSource = CursorSource.NONE,
+)
+
 /**
  * Industry-Standard 120Hz Hardware-Accelerated Canvas Surface for Xiaomi Pad 8 Pro + Focus Pen Pro.
  *
@@ -116,6 +137,7 @@ class JetpackInkCanvasView(
     private val onLassoSelectionChanged: (Set<String>, Set<String>, Set<String>) -> Unit = { _, _, _ -> },
     private val onLassoTransformCommitted: (Set<String>, Set<String>, Set<String>, LassoTransform) -> Unit = { _, _, _, _ -> },
     private val strokeLookup: (String) -> VectorStroke? = { null },
+    private val attachedMasksLookup: (Set<String>) -> List<VectorStroke> = { emptyList() },
     private val onEraseSessionStarted: () -> Unit = {},
     private val onEraseStep: (Float, Float, Float, BrushTool) -> BoundingBox? = { _, _, _, _ -> null },
     private val onErasePathCommitted: (List<StrokePoint>, Float, BrushTool) -> Unit = { _, _, _ -> },
@@ -164,6 +186,7 @@ class JetpackInkCanvasView(
     private var predictedWorldPoint: Pair<Float, Float>? = null
     private var activeSmudgeColorHex: String? = null
     private var isLiveErasing: Boolean = false
+    private var isTouchActive: Boolean = false
     private val activeEraserPoints = ArrayList<StrokePoint>(128)
     private var lastEraseWorldX: Float = Float.NaN
     private var lastEraseWorldY: Float = Float.NaN
@@ -603,11 +626,15 @@ class JetpackInkCanvasView(
         touchMode = TouchMode.LASSO_TRANSFORM
         onCanvasDrawTouchStart()
         val sIds = lassoController.selectedStrokeIds
-        val previewList = ArrayList<VectorStroke>(sIds.size)
+        val previewList = ArrayList<VectorStroke>(sIds.size + 4)
         for (id in sIds) {
-            strokeLookup(id)?.let { previewList.add(it) }
+            strokeLookup(id)?.let { if (!it.isEraserMask) previewList.add(it) }
         }
+        val attachedMasks = attachedMasksLookup(sIds)
+        previewList.addAll(attachedMasks)
+        previewList.sortWith(compareBy<VectorStroke> { it.orderIndex }.thenBy { it.createdAt })
         renderView.lassoPreviewStrokes = previewList
+        renderView.lassoPreviewHasMasks = attachedMasks.isNotEmpty()
         renderView.lassoExcludedStrokeIds = sIds
         renderView.lassoLiveTransform = lassoController.liveTransform
         renderView.lassoIsRotating = lassoController.state == LassoState.ROTATING
@@ -643,8 +670,9 @@ class JetpackInkCanvasView(
                 val newBounds = lassoController.selectionBounds
 
                 if (!committed.isIdentity) {
-                    // Step 1: Purge stale cached Path / Capsules / ResampledPoints for ALL transformed strokes!
-                    renderView.invalidateStrokesGeometry(sIds)
+                    // Step 1: Purge stale cached Path / Capsules / ResampledPoints for ALL transformed strokes & masks!
+                    val attachedMaskIds = attachedMasksLookup(sIds).map { it.strokeId }.toSet()
+                    renderView.invalidateStrokesGeometry(sIds + attachedMaskIds)
                     // Step 2: Bake coordinates synchronously in memory + R-Tree + kick off Room DB persistence FIRST!
                     onLassoTransformCommitted(sIds, lIds, aIds, committed)
                     // Step 3: Invalidate BOTH old and new selection bounds immediately so tiles redraw at NEW coords!
@@ -663,6 +691,7 @@ class JetpackInkCanvasView(
                 // Step 4: ONLY AFTER baking & invalidating, clear preview transform & update selection box!
                 renderView.lassoExcludedStrokeIds = emptySet()
                 renderView.lassoPreviewStrokes = emptyList()
+                renderView.lassoPreviewHasMasks = false
                 renderView.lassoLiveTransform = LassoTransform.IDENTITY
                 renderView.lassoIsRotating = false
                 renderView.lassoSelectionBounds = newBounds
@@ -679,6 +708,7 @@ class JetpackInkCanvasView(
         lassoController.onActionUp()
         renderView.lassoExcludedStrokeIds = emptySet()
         renderView.lassoPreviewStrokes = emptyList()
+        renderView.lassoPreviewHasMasks = false
         renderView.lassoLiveTransform = LassoTransform.IDENTITY
         renderView.lassoIsRotating = false
         touchMode = TouchMode.NONE
@@ -914,11 +944,22 @@ class JetpackInkCanvasView(
         when (val result = inputFilter.processSample(sample, drawWithFingers)) {
             InputFilterResult.Rejected -> Unit
             InputFilterResult.Buffered -> {
-                // While buffered (< 3dp & < 45ms), show ONLY eraser cursor ring if erasing (ZERO stray dots!)
+                // While buffered (< 3dp & < 45ms), show ONLY unified single eraser cursor ring (hide hover!)
+                isTouchActive = true
                 if (isEraserTool(activeBrushPreset.tool)) {
-                    val (wx, wy) = viewportController.screenToWorld(sample.screenX, sample.screenY)
-                    renderView.activeEraserWorldPos = wx to wy
-                    renderView.activeEraserWorldRadius = (activeToolConfig.thickness * 0.5f).coerceAtLeast(3f)
+                    val radiusWorld = (activeToolConfig.thickness * 0.5f).coerceAtLeast(3f)
+                    val radiusPx = (radiusWorld * viewportController.viewport.zoom).coerceAtLeast(3f)
+                    renderView.activeCursor = ActiveCursorState(
+                        screenX = sample.screenX,
+                        screenY = sample.screenY,
+                        radiusPx = radiusPx,
+                        visible = true,
+                        isEraser = true,
+                        source = CursorSource.TOUCH_ACTIVE,
+                    )
+                    renderView.invalidate()
+                } else if (renderView.activeCursor.visible) {
+                    renderView.activeCursor = ActiveCursorState(visible = false, source = CursorSource.NONE)
                     renderView.invalidate()
                 }
             }
@@ -1274,7 +1315,8 @@ class JetpackInkCanvasView(
         activeRawPoints.clear()
 
         // Two-Phase 120Hz Precision / Whole-Stroke Eraser Session:
-        // Phase 1 (DOWN/MOVE): ZERO StrokeSplitter, ZERO DB, sub-0.3ms live CLEAR on cached tiles!
+        // Phase 1 (DOWN/MOVE): ZERO StrokeSplitter, ZERO DB, sub-0.3ms live CLEAR on active layer tiles!
+        isTouchActive = true
         if (isEraserTool(activeBrushPreset.tool)) {
             isLiveErasing = true
             activeEraserPoints.clear()
@@ -1284,6 +1326,10 @@ class JetpackInkCanvasView(
             activeEraserPoints.add(StrokePoint(wx, wy, pressure, tilt, rot, 0L))
             performPhase1LiveEraseSegment(wx, wy, wx, wy)
             return
+        }
+        // Hide hover cursor cleanly while actively drawing with a brush
+        if (renderView.activeCursor.visible) {
+            renderView.activeCursor = ActiveCursorState(visible = false, source = CursorSource.NONE)
         }
 
         isLiveErasing = false
@@ -1387,12 +1433,23 @@ class JetpackInkCanvasView(
 
     private fun performPhase1LiveEraseSegment(x0: Float, y0: Float, x1: Float, y1: Float) {
         val radius = (activeToolConfig.thickness * 0.5f).coerceAtLeast(3f)
-        renderView.activeEraserWorldPos = x1 to y1
-        renderView.activeEraserWorldRadius = radius
+        val (sx, sy) = viewportController.worldToScreen(x1, y1)
+        val radiusPx = (radius * viewportController.viewport.zoom).coerceAtLeast(3f)
+        // Single unified active cursor (hover is suppressed while isTouchActive == true)
+        renderView.activeCursor = ActiveCursorState(
+            screenX = sx,
+            screenY = sy,
+            radiusPx = radiusPx,
+            visible = true,
+            isEraser = true,
+            source = CursorSource.TOUCH_ACTIVE,
+        )
 
         // Punch a single PorterDuff.Mode.CLEAR segment straight into touched dry tiles (< 0.3ms!)
-        // In DRAWING mode scope to active layer; in NOTEBOOK/SKETCH preview across visible layers.
-        val scopeLayerId = if (documentMode == DocumentMode.DRAWING) activeLayerId else null
+        // PRECISION mode scopes strictly to `activeLayerId` so live drag is 100% pixel-identical to ACTION_UP!
+        val isPrecision = activeBrushPreset.tool == BrushTool.ERASER_PARTIAL ||
+            activeBrushPreset.tool == BrushTool.KNEADED_ERASER
+        val scopeLayerId = if (isPrecision) activeLayerId else null
         renderView.eraseLiveTileSegment(
             layerId = scopeLayerId,
             x0 = x0,
@@ -1406,6 +1463,7 @@ class JetpackInkCanvasView(
     }
 
     private fun onDrawEnd(screenX: Float, screenY: Float, timestampMs: Long) {
+        isTouchActive = false
         if (isLiveErasing) {
             val (wx, wy) = viewportController.screenToWorld(screenX, screenY)
             if (activeEraserPoints.isEmpty() || hypot(wx - activeEraserPoints.last().x, wy - activeEraserPoints.last().y) >= 0.5f) {
@@ -1419,12 +1477,12 @@ class JetpackInkCanvasView(
             activeEraserPoints.clear()
             lastEraseWorldX = Float.NaN
             lastEraseWorldY = Float.NaN
-            renderView.activeEraserWorldPos = null
+            renderView.activeCursor = ActiveCursorState(visible = false, source = CursorSource.NONE)
             activeStrokePointerId = null
             touchMode = TouchMode.NONE
             onCanvasDrawTouchEnd()
 
-            // Phase 2: Exact geometric StrokeSplitter + atomic Undo + async DB commit!
+            // Phase 2: Non-destructive Ordered Layer Mask Stroke (PRECISION) or Whole-Stroke deletion!
             onErasePathCommitted(finalPath, radius, tool)
             renderView.invalidate()
             return
@@ -1754,6 +1812,7 @@ class JetpackInkCanvasView(
     }
 
     private fun cancelActiveStrokeOrErase() {
+        isTouchActive = false
         if (isLiveErasing) {
             if (activeEraserPoints.isNotEmpty()) {
                 val r = (activeToolConfig.thickness * 0.5f).coerceAtLeast(3f)
@@ -1764,9 +1823,9 @@ class JetpackInkCanvasView(
             activeEraserPoints.clear()
             lastEraseWorldX = Float.NaN
             lastEraseWorldY = Float.NaN
-            renderView.activeEraserWorldPos = null
             onEraseSessionCanceled()
         }
+        renderView.activeCursor = ActiveCursorState(visible = false, source = CursorSource.NONE)
         shapeHoldDetector.onUpOrCancel()
         wetResampler.reset()
         renderView.clearWetBufferStroke()
@@ -1813,6 +1872,7 @@ class JetpackInkCanvasView(
             val candidates = renderView.rTree?.query(lassoBox) ?: emptyList()
             val hitStrokes = candidates
                 .filter { entry ->
+                    if (entry.payload.isEraserMask) return@filter false
                     if (lassoPoly.size >= 3) {
                         LassoSelectionController.isStrokeInsideLassoPolygon(entry.payload, lassoPoly)
                     } else {
@@ -1987,13 +2047,32 @@ class JetpackInkCanvasView(
             // Layer 2: Record stylus hover activity for 500ms Stylus Proximity Lockout!
             inputFilter.recordStylusActivity(event.eventTime)
         }
-        val actions = bridge.onHoverEvent(event)
-        for (action in actions) {
-            if (action is PenAction.HoverUpdated) {
-                val radiusPx = (activeToolConfig.thickness * viewportController.viewport.zoom * 0.5f).coerceAtLeast(3f)
-                renderView.hoverCursor = action.cursor.copy(brushPreviewRadiusPx = radiusPx)
-                renderView.hoverIsEraser = isEraserTool(activeBrushPreset.tool)
+        if (event.actionMasked == MotionEvent.ACTION_HOVER_EXIT) {
+            if (!isTouchActive && renderView.activeCursor.source == CursorSource.HOVER) {
+                renderView.activeCursor = ActiveCursorState(visible = false, source = CursorSource.NONE)
                 renderView.invalidate()
+            }
+            val actions = bridge.onHoverEvent(event)
+            if (actions.isNotEmpty()) onPenActions(actions)
+            return true
+        }
+        val actions = bridge.onHoverEvent(event)
+        // Strict single-cursor guard: NEVER display hover cursor while touch/eraser is actively pressed!
+        if (!isTouchActive) {
+            for (action in actions) {
+                if (action is PenAction.HoverUpdated) {
+                    val radiusPx = (activeToolConfig.thickness * viewportController.viewport.zoom * 0.5f).coerceAtLeast(3f)
+                    renderView.activeCursor = ActiveCursorState(
+                        screenX = action.cursor.x,
+                        screenY = action.cursor.y,
+                        radiusPx = radiusPx,
+                        visible = action.cursor.visible,
+                        isEraser = isEraserTool(activeBrushPreset.tool),
+                        orientationRadians = action.cursor.orientationRadians,
+                        source = if (action.cursor.visible) CursorSource.HOVER else CursorSource.NONE,
+                    )
+                    renderView.invalidate()
+                }
             }
         }
         if (actions.isNotEmpty()) onPenActions(actions)
@@ -2146,8 +2225,7 @@ private class UnifiedCanvasRenderView(
     var rulerState: RulerState = RulerState()
     var symmetryConfig: SymmetryConfig = SymmetryConfig()
     var precisionGuides: PrecisionGuidesState = PrecisionGuidesState()
-    var hoverCursor: HoverCursorState = HoverCursorState()
-    var hoverIsEraser: Boolean = false
+    var activeCursor: ActiveCursorState = ActiveCursorState()
     var isDarkMode: Boolean = true
     var trackPerfHud: Boolean = false
 
@@ -2176,10 +2254,6 @@ private class UnifiedCanvasRenderView(
     var activeWetColor: String = "#F8FAFCFF"
     var activeWetShapeType: ShapeType = ShapeType.FREEHAND
 
-    // Active eraser visual cursor state
-    var activeEraserWorldPos: Pair<Float, Float>? = null
-    var activeEraserWorldRadius: Float = 12f
-
     // Lasso live preview & selection box state
     var activeLassoLoopPoints: List<StrokePoint> = emptyList()
     var lassoSelectionBounds: BoundingBox? = null
@@ -2187,6 +2261,7 @@ private class UnifiedCanvasRenderView(
     var lassoIsRotating: Boolean = false
     var lassoExcludedStrokeIds: Set<String> = emptySet()
     var lassoPreviewStrokes: List<VectorStroke> = emptyList()
+    var lassoPreviewHasMasks: Boolean = false
 
     var selectedStrokeIds: Set<String> = emptySet()
     var selectedMathLabelId: String? = null
@@ -2522,18 +2597,6 @@ private class UnifiedCanvasRenderView(
             drawCalls += drawInteractiveLassoBox(canvas, lassoSelectionBounds!!, safeZoom)
         }
 
-        // Area 1: Adaptive Eraser Cursor Ring under stylus tip during active erasing
-        val eraserPos = activeEraserWorldPos
-        if (eraserPos != null) {
-            val invZ = 1f / safeZoom.coerceAtLeast(0.15f)
-            eraserOutlineDarkPaint.strokeWidth = 2.6f * invZ
-            eraserOutlineLightPaint.strokeWidth = 1.6f * invZ
-            eraserOutlineLightPaint.color = if (isDarkMode) 0xE6F8FAFC.toInt() else 0xE6334155.toInt()
-            canvas.drawCircle(eraserPos.first, eraserPos.second, activeEraserWorldRadius, eraserOutlineDarkPaint)
-            canvas.drawCircle(eraserPos.first, eraserPos.second, activeEraserWorldRadius, eraserOutlineLightPaint)
-            drawCalls += 2
-        }
-
         canvas.restore()
 
         // O(1) Single-Call Persistent Wet Stroke Buffer Blit (ZERO per-frame dab loop, ZERO saveLayer!)
@@ -2547,18 +2610,20 @@ private class UnifiedCanvasRenderView(
             drawRulerOverlay(canvas); drawCalls++
         }
 
-        if (hoverCursor.visible) {
+        // Single Unified Cursor (Active Touch Eraser OR Hover — NEVER two rings simultaneously!)
+        val cur = activeCursor
+        if (cur.visible && cur.source != CursorSource.NONE) {
             canvas.save()
-            canvas.translate(hoverCursor.x, hoverCursor.y)
-            val r = hoverCursor.brushPreviewRadiusPx
-            if (hoverIsEraser) {
+            canvas.translate(cur.screenX, cur.screenY)
+            val r = cur.radiusPx.coerceAtLeast(3f)
+            if (cur.isEraser) {
                 eraserOutlineDarkPaint.strokeWidth = 2.6f
                 eraserOutlineLightPaint.strokeWidth = 1.6f
                 eraserOutlineLightPaint.color = if (isDarkMode) 0xE6F8FAFC.toInt() else 0xE6334155.toInt()
                 canvas.drawCircle(0f, 0f, r, eraserOutlineDarkPaint)
                 canvas.drawCircle(0f, 0f, r, eraserOutlineLightPaint)
             } else {
-                canvas.rotate(Math.toDegrees(hoverCursor.orientationRadians.toDouble()).toFloat())
+                canvas.rotate(Math.toDegrees(cur.orientationRadians.toDouble()).toFloat())
                 canvas.drawOval(-r, -r * 0.65f, r, r * 0.65f, hoverPaint)
                 canvas.drawLine(-r - 4f, 0f, r + 4f, 0f, hoverPaint)
             }
@@ -2590,28 +2655,43 @@ private class UnifiedCanvasRenderView(
     private fun drawLassoLivePreviewStrokes(canvas: Canvas, safeZoom: Float): Int {
         var calls = 0
         applyLassoTransformToMatrix(lassoLiveTransform)
-        canvas.save()
+        // If selected strokes carry EraserMasks, isolate in a saveLayer so CLEAR punches ONLY the preview!
+        val layerSave = if (lassoPreviewHasMasks) {
+            canvas.saveLayer(null, null)
+        } else {
+            canvas.save()
+        }
         canvas.concat(lassoMatrix)
         for (i in lassoPreviewStrokes.indices) {
             val s = lassoPreviewStrokes[i]
-            calls += proRenderer.renderStroke(
-                canvas = canvas,
-                strokeId = s.strokeId,
-                points = s.points,
-                predicted = null,
-                tool = s.tool,
-                colorHex = s.color,
-                baseWidth = s.baseWidth,
-                rawParams = s.brushParams,
-                shapeType = s.shapeType,
-                safeZoom = safeZoom,
-                layerBlendMode = BlendModeType.NORMAL,
-                measurementUnit = precisionGuides.measurementUnit,
-                scaleFactor = precisionGuides.scaleFactor,
-                isDarkCanvas = isDarkMode,
-            )
+            calls += if (s.isEraserMask) {
+                proRenderer.renderEraserMaskStroke(
+                    canvas = canvas,
+                    strokeId = s.strokeId,
+                    points = s.points,
+                    baseWidth = s.baseWidth,
+                    softness = s.eraserSoftness,
+                )
+            } else {
+                proRenderer.renderStroke(
+                    canvas = canvas,
+                    strokeId = s.strokeId,
+                    points = s.points,
+                    predicted = null,
+                    tool = s.tool,
+                    colorHex = s.color,
+                    baseWidth = s.baseWidth,
+                    rawParams = s.brushParams,
+                    shapeType = s.shapeType,
+                    safeZoom = safeZoom,
+                    layerBlendMode = BlendModeType.NORMAL,
+                    measurementUnit = precisionGuides.measurementUnit,
+                    scaleFactor = precisionGuides.scaleFactor,
+                    isDarkCanvas = isDarkMode,
+                )
+            }
         }
-        canvas.restore()
+        canvas.restoreToCount(layerSave)
         return calls
     }
 

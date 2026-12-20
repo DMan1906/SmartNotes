@@ -204,4 +204,62 @@ class LassoTransformTest {
         assertTrue(delta3.isNotEmpty())
         assertEquals(resampler.getEmittedPoints().size - lastDrawnIndex, delta3.size)
     }
+
+    @Test
+    fun orderedLayerEraserMaskPreservesLayerOrderAndMovesWithLassoSelection() {
+        val thickStrokePts = listOf(
+            StrokePoint(100f, 100f, 0.9f, 0f, 0f, 0L),
+            StrokePoint(300f, 100f, 0.9f, 0f, 0f, 16L),
+        )
+        val thickStroke = VectorStroke(
+            strokeId = "s_thick",
+            layerId = "lyr_1",
+            tool = BrushTool.WATERCOLOR_BRUSH,
+            color = "#8B5CF6FF",
+            baseWidth = 40f,
+            createdAt = 100L,
+            orderIndex = 10L,
+            bbox = BoundingBox.fromPoints(thickStrokePts),
+            points = thickStrokePts,
+        )
+        // Precision EraserMask bites ONLY the top edge of thickStroke (y=85), drawn AFTER thickStroke (orderIndex=20)
+        val bitePts = listOf(
+            StrokePoint(180f, 82f, 0.5f, 0f, 0f, 0L),
+            StrokePoint(220f, 82f, 0.5f, 0f, 0f, 16L),
+        )
+        val edgeBiteMask = VectorStroke(
+            strokeId = "emask_1",
+            layerId = "lyr_1",
+            tool = BrushTool.ERASER_PARTIAL,
+            color = "#00000000",
+            baseWidth = 20f,
+            createdAt = 200L,
+            orderIndex = 20L,
+            isEraserMask = true,
+            eraserSoftness = 0.2f,
+            bbox = BoundingBox.fromPoints(bitePts).expandBy(10f),
+            points = bitePts,
+        )
+        // Earlier mask (orderIndex=5) and different-layer mask must NOT attach to thickStroke
+        val earlierMask = edgeBiteMask.copy(strokeId = "emask_old", orderIndex = 5L)
+        val otherLayerMask = edgeBiteMask.copy(strokeId = "emask_other_layer", layerId = "lyr_2", orderIndex = 25L)
+        // New stroke drawn AFTER mask (orderIndex=30) must sit above mask in draw order
+        val overStroke = thickStroke.copy(strokeId = "s_over", orderIndex = 30L)
+
+        val all = listOf(overStroke, earlierMask, edgeBiteMask, thickStroke, otherLayerMask)
+        val orderedLayer1 = all.filter { it.layerId == "lyr_1" }
+            .sortedWith(compareBy<VectorStroke> { it.orderIndex }.thenBy { it.createdAt })
+        assertEquals(listOf("emask_old", "s_thick", "emask_1", "s_over"), orderedLayer1.map { it.strokeId })
+
+        val attached = LassoSelectionController.findAttachedLocalMasks(listOf(thickStroke), all)
+        assertEquals(listOf("emask_1"), attached.map { it.strokeId })
+
+        // Transform both thickStroke and its attached mask via Lasso Move(+150, +80) + Scale(1.5x)
+        val transform = LassoTransform(translateX = 150f, translateY = 80f, scaleX = 1.5f, scaleY = 1.5f, pivotX = 100f, pivotY = 100f)
+        val movedMask = LassoSelectionController.bakeStroke(edgeBiteMask, transform)
+        assertTrue(movedMask.isEraserMask)
+        assertEquals(30f, movedMask.baseWidth, 0.01f)
+        assertEquals(370f, movedMask.points[0].x, 0.01f) // 100 + (180-100)*1.5 + 150 = 370
+        assertEquals(153f, movedMask.points[0].y, 0.01f) // 100 + (82-100)*1.5 + 80 = 153
+    }
 }

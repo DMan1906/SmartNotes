@@ -3,6 +3,7 @@ package com.smartnotes.tablet.ink
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BlendMode
+import android.graphics.BlurMaskFilter
 import android.graphics.Canvas
 import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
@@ -101,6 +102,19 @@ class ProStrokeRenderer {
         textAlign = Paint.Align.CENTER
         isFakeBoldText = true
     }
+    // Pre-allocated Non-Destructive Layer Mask Eraser paints (PorterDuff.Mode.CLEAR inside isolated layer tile!)
+    private val eraserMaskClearPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+        xfermode = PorterDuffXfermode(PorterDuff.Mode.CLEAR)
+    }
+    private val eraserMaskDotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        xfermode = PorterDuffXfermode(PorterDuff.Mode.CLEAR)
+    }
+    private var lastEraserBlurRadiusPx: Float = -1f
+    private var cachedEraserBlurFilter: BlurMaskFilter? = null
 
     // Pre-allocated DashPathEffects
     private val dashEffect = DashPathEffect(floatArrayOf(12f, 8f), 0f)
@@ -544,6 +558,52 @@ class ProStrokeRenderer {
             cachedTintFilter = PorterDuffColorFilter(opaque, PorterDuff.Mode.SRC_IN)
         }
         return cachedTintFilter!!
+    }
+
+    /**
+     * Renders a non-destructive Vector Eraser Mask stroke (`isEraserMask = true`) strictly inside an
+     * isolated offscreen layer tile / `saveLayer` using `PorterDuff.Mode.CLEAR` (with optional soft blur).
+     * Never affects the background grid, page paper, or other layers, and stays razor-sharp at any zoom!
+     */
+    fun renderEraserMaskStroke(
+        canvas: Canvas,
+        strokeId: String?,
+        points: List<StrokePoint>,
+        baseWidth: Float,
+        softness: Float,
+    ): Int {
+        if (points.isEmpty()) return 0
+        val diameter = baseWidth.coerceAtLeast(2f)
+        val radius = diameter * 0.5f
+
+        val blurFilter = if (softness > 0.08f) {
+            val blurR = ((diameter * 0.28f * softness.coerceIn(0f, 1f)).coerceIn(0.8f, 32f) * 2f).toInt() / 2f
+            if (blurR != lastEraserBlurRadiusPx || cachedEraserBlurFilter == null) {
+                lastEraserBlurRadiusPx = blurR
+                cachedEraserBlurFilter = BlurMaskFilter(blurR.coerceAtLeast(0.5f), BlurMaskFilter.Blur.NORMAL)
+            }
+            cachedEraserBlurFilter
+        } else {
+            null
+        }
+
+        if (points.size == 1) {
+            eraserMaskDotPaint.maskFilter = blurFilter
+            canvas.drawCircle(points[0].x, points[0].y, radius, eraserMaskDotPaint)
+            eraserMaskDotPaint.maskFilter = null
+            return 1
+        }
+
+        eraserMaskClearPaint.strokeWidth = diameter
+        eraserMaskClearPaint.maskFilter = blurFilter
+        val path = if (strokeId != null) {
+            cachedStrokePaths.getOrPut(strokeId) { buildSmoothPath(points, straight = false) }
+        } else {
+            buildSmoothPathInto(reusablePath, points, null, straight = false)
+        }
+        canvas.drawPath(path, eraserMaskClearPaint)
+        eraserMaskClearPaint.maskFilter = null
+        return 1
     }
 
     private fun computeStrokeBoundsInto(

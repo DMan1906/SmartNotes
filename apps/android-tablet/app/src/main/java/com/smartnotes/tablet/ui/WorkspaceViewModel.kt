@@ -11,6 +11,7 @@ import com.smartnotes.engine.ai.SpatialSourceRef
 import com.smartnotes.engine.brush.ArtBrushPreset
 import com.smartnotes.engine.brush.BrushEngine
 import com.smartnotes.engine.brush.BrushPreset
+import com.smartnotes.engine.brush.ContinuousArcResampler
 import com.smartnotes.engine.brush.ProBrushEngine
 import com.smartnotes.engine.brush.StrokeSplitter
 import com.smartnotes.engine.brush.ToolConfig
@@ -259,7 +260,14 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
     private var autoSaveJob: Job? = null
     private var lastLassoMathBounds: BoundingBox? = null
     private var cacheMutationSeq: Long = 0L
+    private var nextOrderIndex: Long = 1L
     private val viewportPrefs = application.getSharedPreferences("smartnotes_viewport_v1", android.content.Context.MODE_PRIVATE)
+
+    private fun nextStrokeOrderIndex(): Long {
+        val now = System.currentTimeMillis()
+        nextOrderIndex = maxOf(nextOrderIndex + 1L, now)
+        return nextOrderIndex
+    }
 
     val focusPenController = FocusPenInputController()
     val focusPenGestureManager = FocusPenGestureManager(application)
@@ -286,9 +294,16 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
             val removedLabels: List<CanvasTextLabelEntity> = emptyList(),
             val removedAiCards: List<PinnedAiNoteCard> = emptyList(),
         ) : UndoableOp
+        data class AddEraserMaskCommand(
+            val maskStroke: VectorStroke,
+            val removedTapes: List<SmartTapeBlock> = emptyList(),
+            val removedLabels: List<CanvasTextLabelEntity> = emptyList(),
+            val removedAiCards: List<PinnedAiNoteCard> = emptyList(),
+        ) : UndoableOp
         data class TransformSelectionCommand(
             val beforeStrokes: List<VectorStroke>,
             val afterStrokes: List<VectorStroke>,
+            val addedClonedMasks: List<VectorStroke> = emptyList(),
             val beforeLabels: List<CanvasTextLabelEntity>,
             val afterLabels: List<CanvasTextLabelEntity>,
             val beforeAiCards: List<PinnedAiNoteCard>,
@@ -341,6 +356,11 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
     private val redoStack = ArrayDeque<UndoableOp>()
 
     fun getStrokeById(strokeId: String): VectorStroke? = loadedStrokes[strokeId]
+
+    fun getAttachedEraserMasks(selectedStrokeIds: Set<String>): List<VectorStroke> {
+        val selected = selectedStrokeIds.mapNotNull { loadedStrokes[it] }
+        return LassoSelectionController.findAttachedLocalMasks(selected, loadedStrokes.values)
+    }
 
     private fun nextInvalidateAll(): CanvasCacheMutation.InvalidateAll =
         CanvasCacheMutation.InvalidateAll(++cacheMutationSeq)
@@ -1106,6 +1126,9 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                         pageIndex = se.pageIndex,
                         shapeType = runCatching { ShapeType.valueOf(se.shapeType.uppercase()) }.getOrDefault(ShapeType.FREEHAND),
                         brushParams = parsedParams,
+                        isEraserMask = se.isEraserMask,
+                        eraserSoftness = se.eraserSoftness,
+                        orderIndex = if (se.orderIndex > 0L) se.orderIndex else se.createdAt,
                     )
                 }.getOrNull()
             }
@@ -1121,10 +1144,15 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                 layerManager = LayerStackManager(layers)
                 pageManager = NotebookPageManager(pages.ifEmpty { listOf(NotebookPage(pageIndex = 0)) })
                 sceneNavigator = SceneNavigator(storedScenes)
+                nextOrderIndex = (storedStrokes.maxOfOrNull { maxOf(it.orderIndex, it.createdAt) } ?: 0L) + 1L
                 for (s in storedStrokes) {
                     loadedStrokes[s.strokeId] = s
                     strokeRTree.insert(SpatialEntry(s.strokeId, s.bbox, s))
-                    undoStack.addLast(UndoableOp.StrokesBatchAdded(listOf(s)))
+                    if (s.isEraserMask) {
+                        undoStack.addLast(UndoableOp.AddEraserMaskCommand(s))
+                    } else {
+                        undoStack.addLast(UndoableOp.StrokesBatchAdded(listOf(s)))
+                    }
                 }
 
                 // Bug 1: Rebuild WorkspaceToolProfile strictly for this document's mode & coerce active tool
@@ -2528,10 +2556,14 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
 
         val beforeStrokes = mutableListOf<VectorStroke>()
         val afterStrokes = mutableListOf<VectorStroke>()
+        val addedClonedMasks = mutableListOf<VectorStroke>()
         var dirtyBounds: BoundingBox? = null
 
-        for (id in strokeIds) {
-            val before = loadedStrokes[id] ?: continue
+        val selectedRegularStrokes = strokeIds.mapNotNull { loadedStrokes[it] }.filterNot { it.isEraserMask }
+        val attachedLocalMasks = LassoSelectionController.findAttachedLocalMasks(selectedRegularStrokes, loadedStrokes.values)
+
+        for (before in selectedRegularStrokes) {
+            val id = before.strokeId
             val pageBounds = if (st.mode == DocumentMode.NOTEBOOK) {
                 NotebookPageLayout.pageBounds(st.pages, before.pageIndex ?: st.activePageIndex)
             } else {
@@ -2545,6 +2577,44 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
             val padBefore = before.bbox.expandBy((before.baseWidth * 1.5f).coerceAtLeast(12f))
             val padAfter = after.bbox.expandBy((after.baseWidth * 1.5f).coerceAtLeast(12f))
             dirtyBounds = (dirtyBounds?.union(padBefore) ?: padBefore).union(padAfter)
+        }
+
+        // Carry attached EraserMasks with the transformed strokes so curved cutouts move/scale intact!
+        for (mask in attachedLocalMasks) {
+            val pageBounds = if (st.mode == DocumentMode.NOTEBOOK) {
+                NotebookPageLayout.pageBounds(st.pages, mask.pageIndex ?: st.activePageIndex)
+            } else {
+                null
+            }
+            val maskBox = mask.bbox.expandBy((mask.baseWidth * 0.5f).coerceAtLeast(4f))
+            val sharedWithUnselected = loadedStrokes.values.any { other ->
+                !other.isEraserMask &&
+                    other.strokeId !in strokeIds &&
+                    other.layerId == mask.layerId &&
+                    other.orderIndex < mask.orderIndex &&
+                    other.bbox.expandBy((other.baseWidth * 0.5f).coerceAtLeast(4f)).intersects(maskBox)
+            }
+            val bakedMask = LassoSelectionController.bakeStroke(mask, transform, pageBounds)
+            if (sharedWithUnselected) {
+                // Keep original mask for untouched strokes, attach a transformed clone above moved strokes
+                val cloned = bakedMask.copy(
+                    strokeId = "emask_mv_${UUID.randomUUID().toString().replace("-", "").take(10)}",
+                    orderIndex = nextStrokeOrderIndex(),
+                )
+                addedClonedMasks += cloned
+                loadedStrokes[cloned.strokeId] = cloned
+                strokeRTree.insert(SpatialEntry(cloned.strokeId, cloned.bbox, cloned))
+                val padClone = cloned.bbox.expandBy((cloned.baseWidth * 1.5f).coerceAtLeast(12f))
+                dirtyBounds = dirtyBounds?.union(padClone) ?: padClone
+            } else {
+                beforeStrokes += mask
+                afterStrokes += bakedMask
+                loadedStrokes[mask.strokeId] = bakedMask
+                strokeRTree.insert(SpatialEntry(mask.strokeId, bakedMask.bbox, bakedMask))
+                val padBefore = mask.bbox.expandBy((mask.baseWidth * 1.5f).coerceAtLeast(12f))
+                val padAfter = bakedMask.bbox.expandBy((bakedMask.baseWidth * 1.5f).coerceAtLeast(12f))
+                dirtyBounds = (dirtyBounds?.union(padBefore) ?: padBefore).union(padAfter)
+            }
         }
 
         val beforeLabels = mutableListOf<CanvasTextLabelEntity>()
@@ -2606,6 +2676,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
             UndoableOp.TransformSelectionCommand(
                 beforeStrokes = beforeStrokes,
                 afterStrokes = afterStrokes,
+                addedClonedMasks = addedClonedMasks,
                 beforeLabels = beforeLabels,
                 afterLabels = afterLabels,
                 beforeAiCards = beforeAiCards,
@@ -2614,7 +2685,8 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
         )
         redoStack.clear()
 
-        if (afterStrokes.isNotEmpty()) persistStrokesToDbAsync(docId, afterStrokes)
+        val allPersistedStrokes = afterStrokes + addedClonedMasks
+        if (allPersistedStrokes.isNotEmpty()) persistStrokesToDbAsync(docId, allPersistedStrokes)
         if (afterLabels.isNotEmpty()) {
             viewModelScope.launch(Dispatchers.IO) {
                 afterLabels.forEach { db.dao().upsertCanvasTextLabel(it) }
@@ -3536,12 +3608,13 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     /**
-     * Phase 2 (ACTION_UP) of Two-Phase 120Hz Precision / Whole-Stroke Eraser:
-     * - Phase 1 (ACTION_MOVE) performed sub-0.3ms visual CLEAR directly on cached tiles without
-     *   running StrokeSplitter or DB writes.
-     * - Phase 2 computes `eraserBbox`, pre-filters ONLY intersecting candidate strokes via R-Tree,
-     *   runs exact `StrokeSplitter` on `Dispatchers.Default`, then atomically commits Undo/Redo,
-     *   R-Tree, selective tile invalidation, and asynchronous Room DB persistence on `Dispatchers.IO`.
+     * Phase 2 (ACTION_UP) of Two-Phase 120Hz Eraser:
+     * - PRECISION (`ERASER_PARTIAL` / `KNEADED_ERASER`): Non-destructive Ordered Layer Mask Stroke
+     *   (`isEraserMask = true`, `PorterDuff.Mode.CLEAR` inside isolated per-layer tiles)!
+     *   ZERO `StrokeSplitter` -> preserves exact curved edge bites, O(1) commit, crisp at any zoom,
+     *   and 1-tap non-destructive Undo!
+     * - WHOLE_STROKE (`ERASER_STROKE`): Pre-filtered R-Tree + `StrokeSplitter.intersectsEraserPath`
+     *   for fast whole-stroke deletion in notes.
      */
     fun commitTwoPhaseErasePath(
         eraserPoints: List<StrokePoint>,
@@ -3557,32 +3630,130 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
         val isPrecisionMode = tool == BrushTool.ERASER_PARTIAL || tool == BrushTool.KNEADED_ERASER
         val eraserBbox = BoundingBox.fromPoints(eraserPoints).expandBy(r + 18f)
 
-        // Pre-filter strictly candidate strokes whose bbox intersects the eraser path!
+        // =========================================================================
+        // MODE 1: PRECISION / PARTIAL -> Non-Destructive Ordered Layer Mask Stroke
+        // =========================================================================
+        if (isPrecisionMode && !eraseHighlighterOnly) {
+            val diameter = (r * 2f).coerceAtLeast(4f)
+            val resampled = if (eraserPoints.size >= 2) {
+                ContinuousArcResampler.resampleStroke(eraserPoints, baseWidth = diameter, spacingFactor = 0.20f)
+            } else {
+                eraserPoints
+            }
+            val maskPageIdx = if (st.mode == DocumentMode.NOTEBOOK) {
+                NotebookPageLayout.findPageContaining(st.pages, resampled.first().x, resampled.first().y)?.first?.pageIndex
+                    ?: st.activePageIndex
+            } else {
+                null
+            }
+            val softness = st.activeToolConfig.params.softness.coerceIn(0f, 1f)
+            val now = System.currentTimeMillis()
+            val maskStroke = VectorStroke(
+                strokeId = "emask_${UUID.randomUUID().toString().replace("-", "").take(12)}",
+                layerId = st.activeLayerId,
+                tool = tool,
+                color = "#00000000",
+                baseWidth = diameter,
+                blendMode = BlendModeType.NORMAL,
+                createdAt = now,
+                bbox = BoundingBox.fromPoints(resampled).expandBy(r),
+                points = resampled,
+                pageIndex = maskPageIdx,
+                shapeType = ShapeType.FREEHAND,
+                brushParams = st.activeToolConfig.params,
+                isEraserMask = true,
+                eraserSoftness = softness,
+                orderIndex = nextStrokeOrderIndex(),
+            )
+
+            // Also remove any Smart Tapes / Math Labels / AI Cards directly touched in the same atomic Undo
+            val removedTapes = ArrayList<SmartTapeBlock>()
+            val removedLabels = ArrayList<CanvasTextLabelEntity>()
+            val removedAiCards = ArrayList<PinnedAiNoteCard>()
+            var nextTapes = st.smartTapes
+            var nextLabels = st.canvasTextLabels
+            var nextCards = st.pinnedAiCards
+            if (st.mode == DocumentMode.NOTEBOOK) {
+                val hitTapes = st.smartTapes.filter { it.bbox.intersects(eraserBbox) }
+                if (hitTapes.isNotEmpty()) {
+                    removedTapes += hitTapes
+                    val ids = hitTapes.map { it.tapeId }.toSet()
+                    nextTapes = st.smartTapes.filterNot { it.tapeId in ids }
+                }
+            }
+            val hitLabels = st.canvasTextLabels.filter { it.worldBoundingBox().intersects(eraserBbox) }
+            if (hitLabels.isNotEmpty()) {
+                removedLabels += hitLabels
+                val ids = hitLabels.map { it.id }.toSet()
+                nextLabels = st.canvasTextLabels.filterNot { it.id in ids }
+            }
+            val aiVisible = st.layers.firstOrNull { it.kind == LayerKind.AI_NOTES }?.visible ?: true
+            if (aiVisible) {
+                val hitCards = st.pinnedAiCards.filter { it.worldBoundingBox().intersects(eraserBbox) }
+                if (hitCards.isNotEmpty()) {
+                    removedAiCards += hitCards
+                    val ids = hitCards.map { it.cardId }.toSet()
+                    nextCards = st.pinnedAiCards.filterNot { it.cardId in ids }
+                }
+            }
+
+            loadedStrokes[maskStroke.strokeId] = maskStroke
+            strokeRTree.insert(SpatialEntry(maskStroke.strokeId, maskStroke.bbox, maskStroke))
+            undoStack.addLast(
+                UndoableOp.AddEraserMaskCommand(
+                    maskStroke = maskStroke,
+                    removedTapes = removedTapes,
+                    removedLabels = removedLabels,
+                    removedAiCards = removedAiCards,
+                ),
+            )
+            redoStack.clear()
+
+            // O(1) incremental commit on the active layer's tiles (pixel-identical to live Phase 1!)
+            _uiState.update { cur ->
+                cur.copy(
+                    smartTapes = nextTapes,
+                    canvasTextLabels = nextLabels,
+                    pinnedAiCards = nextCards,
+                    selectedMathLabelId = cur.selectedMathLabelId?.takeIf { id -> nextLabels.any { it.id == id } },
+                    selectedAiCardId = cur.selectedAiCardId?.takeIf { id -> nextCards.any { it.cardId == id } },
+                    contentBounds = strokeRTree.contentBounds(),
+                    canUndo = undoStack.isNotEmpty(),
+                    canRedo = redoStack.isNotEmpty(),
+                    lastCacheMutation = nextIncrementalCommit(listOf(maskStroke)),
+                    renderRevision = cur.renderRevision + 1,
+                )
+            }
+
+            persistStrokesToDbAsync(docId, listOf(maskStroke))
+            if (removedTapes.isNotEmpty() || removedLabels.isNotEmpty() || removedAiCards.isNotEmpty()) {
+                viewModelScope.launch(Dispatchers.IO) {
+                    for (t in removedTapes) db.dao().deleteSmartTape(t.tapeId)
+                    for (l in removedLabels) db.dao().deleteCanvasTextLabel(l.id)
+                    for (c in removedAiCards) db.dao().deleteAiNoteCard(c.cardId)
+                }
+            }
+            scheduleDebouncedAutoSave()
+            return
+        }
+
+        // =========================================================================
+        // MODE 2: WHOLE_STROKE (or Highlighter-Only Eraser) -> Fast R-Tree deletion
+        // =========================================================================
         val candidateStrokes = strokeRTree.query(eraserBbox)
             .map { it.payload }
-            .filter { !eraseHighlighterOnly || it.tool == BrushTool.HIGHLIGHTER }
+            .filter { !it.isEraserMask && (!eraseHighlighterOnly || it.tool == BrushTool.HIGHLIGHTER) }
 
         viewModelScope.launch(Dispatchers.Default) {
             val removedStrokes = ArrayList<VectorStroke>()
-            val addedSubStrokes = ArrayList<VectorStroke>()
             var dirtyBounds: BoundingBox? = eraserBbox
 
             for (target in candidateStrokes) {
-                if (isPrecisionMode) {
-                    val split = StrokeSplitter.splitStrokeByEraserPath(target, eraserPoints, r)
-                    if (!split.wasModified) continue
-                    removedStrokes += target
-                    addedSubStrokes += split.subStrokes
-                    val pad = (target.baseWidth * 1.5f).coerceAtLeast(12f)
-                    val tb = target.bbox.expandBy(pad)
-                    dirtyBounds = dirtyBounds?.union(tb) ?: tb
-                } else {
-                    if (!StrokeSplitter.intersectsEraserPath(target, eraserPoints, r)) continue
-                    removedStrokes += target
-                    val pad = (target.baseWidth * 1.5f).coerceAtLeast(12f)
-                    val tb = target.bbox.expandBy(pad)
-                    dirtyBounds = dirtyBounds?.union(tb) ?: tb
-                }
+                if (!StrokeSplitter.intersectsEraserPath(target, eraserPoints, r)) continue
+                removedStrokes += target
+                val pad = (target.baseWidth * 1.5f).coerceAtLeast(12f)
+                val tb = target.bbox.expandBy(pad)
+                dirtyBounds = dirtyBounds?.union(tb) ?: tb
             }
 
             withContext(Dispatchers.Main) {
@@ -3623,7 +3794,6 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
 
                 val removedIds = removedStrokes.map { it.strokeId }.toSet()
                 if (removedStrokes.isEmpty() && removedTapes.isEmpty() && removedLabels.isEmpty() && removedAiCards.isEmpty()) {
-                    // Restore any live visual CLEAR tiles cleanly if nothing actually intersected geometrically
                     bumpRenderRevision(nextInvalidateRegion(eraserBbox))
                     return@withContext
                 }
@@ -3632,15 +3802,11 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                     strokeRTree.remove(s.strokeId)
                     loadedStrokes.remove(s.strokeId)
                 }
-                for (sub in addedSubStrokes) {
-                    strokeRTree.insert(SpatialEntry(sub.strokeId, sub.bbox, sub))
-                    loadedStrokes[sub.strokeId] = sub
-                }
 
                 undoStack.addLast(
                     UndoableOp.EraseCommand(
                         removedStrokes = removedStrokes,
-                        addedSubStrokes = addedSubStrokes,
+                        addedSubStrokes = emptyList(),
                         removedTapes = removedTapes,
                         removedLabels = removedLabels,
                         removedAiCards = removedAiCards,
@@ -3668,9 +3834,6 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                     for (t in removedTapes) db.dao().deleteSmartTape(t.tapeId)
                     for (l in removedLabels) db.dao().deleteCanvasTextLabel(l.id)
                     for (c in removedAiCards) db.dao().deleteAiNoteCard(c.cardId)
-                }
-                if (addedSubStrokes.isNotEmpty()) {
-                    persistStrokesToDbAsync(docId, addedSubStrokes)
                 }
                 scheduleDebouncedAutoSave()
             }
@@ -3864,7 +4027,10 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
     fun onStrokeCommitted(rawStroke: VectorStroke) {
         val docId = _uiState.value.documentId ?: return
         if (!layerManager.canDrawOnActiveLayer()) return
-        val stroke = rawStroke.copy(audioOffsetMs = audioEngine.currentRecordingOffsetMs())
+        val stroke = rawStroke.copy(
+            audioOffsetMs = audioEngine.currentRecordingOffsetMs(),
+            orderIndex = nextStrokeOrderIndex(),
+        )
 
         val eraseHighlighterOnly = _uiState.value.activeToolConfig.params.eraseHighlighterOnly
         if (stroke.tool == BrushTool.ERASER_PARTIAL) {
@@ -3963,6 +4129,9 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                     pointsJson = json.encodeToString(s.points),
                     shapeType = s.shapeType.name.lowercase(),
                     brushParamsJson = s.brushParams?.let { json.encodeToString(it) },
+                    isEraserMask = s.isEraserMask,
+                    eraserSoftness = s.eraserSoftness,
+                    orderIndex = s.orderIndex,
                 )
             }
             db.dao().upsertStrokes(entities)
@@ -4032,6 +4201,9 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                         pointsJson = json.encodeToString(s.points),
                         shapeType = s.shapeType.name.lowercase(),
                         brushParamsJson = s.brushParams?.let { json.encodeToString(it) },
+                        isEraserMask = s.isEraserMask,
+                        eraserSoftness = s.eraserSoftness,
+                        orderIndex = s.orderIndex,
                     )
                 },
             )
@@ -4102,7 +4274,47 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                 val affectedIds = (last.removedStrokes + last.addedSubStrokes).map { it.strokeId }.toSet()
                 bumpRenderRevision(nextInvalidateRegion(unionStrokeBounds(last.removedStrokes + last.addedSubStrokes), invalidatedStrokeIds = affectedIds))
             }
+            is UndoableOp.AddEraserMaskCommand -> {
+                val mask = last.maskStroke
+                strokeRTree.remove(mask.strokeId)
+                loadedStrokes.remove(mask.strokeId)
+                viewModelScope.launch(Dispatchers.IO) { db.dao().deleteStroke(mask.strokeId) }
+                if (last.removedTapes.isNotEmpty() || last.removedLabels.isNotEmpty() || last.removedAiCards.isNotEmpty()) {
+                    _uiState.update { st ->
+                        st.copy(
+                            smartTapes = st.smartTapes + last.removedTapes,
+                            canvasTextLabels = st.canvasTextLabels + last.removedLabels,
+                            pinnedAiCards = st.pinnedAiCards + last.removedAiCards,
+                        )
+                    }
+                    if (docId != null) {
+                        viewModelScope.launch(Dispatchers.IO) {
+                            last.removedTapes.forEach { t ->
+                                db.dao().upsertSmartTape(
+                                    SmartTapeEntity(
+                                        t.tapeId, docId, t.pageIndex, t.layerId,
+                                        t.bbox.minX, t.bbox.minY, t.bbox.maxX, t.bbox.maxY,
+                                        t.revealed, System.currentTimeMillis(),
+                                    ),
+                                )
+                            }
+                            last.removedLabels.forEach { db.dao().upsertCanvasTextLabel(it) }
+                            if (last.removedAiCards.isNotEmpty()) {
+                                db.dao().upsertAiNoteCards(last.removedAiCards.map { it.toEntity(docId) })
+                            }
+                        }
+                    }
+                }
+                redoStack.addLast(last)
+                val maskBounds = mask.bbox.expandBy((mask.baseWidth * 1.5f).coerceAtLeast(16f))
+                bumpRenderRevision(nextInvalidateRegion(maskBounds, layerId = mask.layerId, invalidatedStrokeIds = setOf(mask.strokeId)))
+            }
             is UndoableOp.TransformSelectionCommand -> {
+                for (cloned in last.addedClonedMasks) {
+                    strokeRTree.remove(cloned.strokeId)
+                    loadedStrokes.remove(cloned.strokeId)
+                    viewModelScope.launch(Dispatchers.IO) { db.dao().deleteStroke(cloned.strokeId) }
+                }
                 for (s in last.beforeStrokes) {
                     strokeRTree.insert(SpatialEntry(s.strokeId, s.bbox, s))
                     loadedStrokes[s.strokeId] = s
@@ -4127,8 +4339,8 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                     }
                 }
                 redoStack.addLast(last)
-                val transformedIds = last.beforeStrokes.map { it.strokeId }.toSet()
-                bumpRenderRevision(nextInvalidateRegion(unionStrokeBounds(last.beforeStrokes + last.afterStrokes), invalidatedStrokeIds = transformedIds))
+                val transformedIds = (last.beforeStrokes + last.addedClonedMasks).map { it.strokeId }.toSet()
+                bumpRenderRevision(nextInvalidateRegion(unionStrokeBounds(last.beforeStrokes + last.afterStrokes + last.addedClonedMasks), invalidatedStrokeIds = transformedIds))
             }
             is UndoableOp.DuplicateSelectionCommand -> {
                 val removedStrokeIds = last.addedStrokes.map { it.strokeId }.toSet()
@@ -4317,13 +4529,43 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                 undoStack.addLast(restoredOp)
                 bumpRenderRevision(nextInvalidateRegion(unionStrokeBounds(restoredOp.removedStrokes + restoredOp.addedSubStrokes)))
             }
+            is UndoableOp.AddEraserMaskCommand -> {
+                val mask = restoredOp.maskStroke
+                strokeRTree.insert(SpatialEntry(mask.strokeId, mask.bbox, mask))
+                loadedStrokes[mask.strokeId] = mask
+                if (docId != null) persistStrokesToDbAsync(docId, listOf(mask))
+                val remTapeIds = restoredOp.removedTapes.map { it.tapeId }.toSet()
+                val remLabelIds = restoredOp.removedLabels.map { it.id }.toSet()
+                val remAiIds = restoredOp.removedAiCards.map { it.cardId }.toSet()
+                if (remTapeIds.isNotEmpty() || remLabelIds.isNotEmpty() || remAiIds.isNotEmpty()) {
+                    _uiState.update { st ->
+                        st.copy(
+                            smartTapes = st.smartTapes.filterNot { it.tapeId in remTapeIds },
+                            canvasTextLabels = st.canvasTextLabels.filterNot { it.id in remLabelIds },
+                            pinnedAiCards = st.pinnedAiCards.filterNot { it.cardId in remAiIds },
+                        )
+                    }
+                    viewModelScope.launch(Dispatchers.IO) {
+                        remTapeIds.forEach { db.dao().deleteSmartTape(it) }
+                        remLabelIds.forEach { db.dao().deleteCanvasTextLabel(it) }
+                        remAiIds.forEach { db.dao().deleteAiNoteCard(it) }
+                    }
+                }
+                undoStack.addLast(restoredOp)
+                bumpRenderRevision(nextIncrementalCommit(listOf(mask)))
+            }
             is UndoableOp.TransformSelectionCommand -> {
                 for (s in restoredOp.afterStrokes) {
                     strokeRTree.insert(SpatialEntry(s.strokeId, s.bbox, s))
                     loadedStrokes[s.strokeId] = s
                 }
-                if (docId != null && restoredOp.afterStrokes.isNotEmpty()) {
-                    persistStrokesToDbAsync(docId, restoredOp.afterStrokes)
+                for (cloned in restoredOp.addedClonedMasks) {
+                    strokeRTree.insert(SpatialEntry(cloned.strokeId, cloned.bbox, cloned))
+                    loadedStrokes[cloned.strokeId] = cloned
+                }
+                val allAfter = restoredOp.afterStrokes + restoredOp.addedClonedMasks
+                if (docId != null && allAfter.isNotEmpty()) {
+                    persistStrokesToDbAsync(docId, allAfter)
                 }
                 val afterLabelMap = restoredOp.afterLabels.associateBy { it.id }
                 val afterAiMap = restoredOp.afterAiCards.associateBy { it.cardId }
@@ -4342,8 +4584,8 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                     }
                 }
                 undoStack.addLast(restoredOp)
-                val transformedIds = restoredOp.afterStrokes.map { it.strokeId }.toSet()
-                bumpRenderRevision(nextInvalidateRegion(unionStrokeBounds(restoredOp.beforeStrokes + restoredOp.afterStrokes), invalidatedStrokeIds = transformedIds))
+                val transformedIds = (restoredOp.afterStrokes + restoredOp.addedClonedMasks).map { it.strokeId }.toSet()
+                bumpRenderRevision(nextInvalidateRegion(unionStrokeBounds(restoredOp.beforeStrokes + restoredOp.afterStrokes + restoredOp.addedClonedMasks), invalidatedStrokeIds = transformedIds))
             }
             is UndoableOp.DuplicateSelectionCommand -> {
                 for (s in restoredOp.addedStrokes) {

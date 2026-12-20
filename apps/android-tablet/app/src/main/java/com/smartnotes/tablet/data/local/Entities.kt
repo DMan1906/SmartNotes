@@ -135,6 +135,9 @@ data class StrokeEntity(
     val pointsJson: String,
     val shapeType: String = "freehand",
     val brushParamsJson: String? = null,
+    val isEraserMask: Boolean = false,
+    val eraserSoftness: Float = 0f,
+    val orderIndex: Long = createdAt,
 )
 
 @Entity(

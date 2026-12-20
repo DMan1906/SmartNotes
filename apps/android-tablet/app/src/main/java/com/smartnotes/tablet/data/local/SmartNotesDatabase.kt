@@ -94,7 +94,7 @@ interface SmartNotesDao {
     suspend fun clearLayers(documentId: String)
 
     // --- Strokes ---
-    @Query("SELECT * FROM vector_strokes WHERE documentId = :documentId ORDER BY createdAt ASC")
+    @Query("SELECT * FROM vector_strokes WHERE documentId = :documentId ORDER BY orderIndex ASC, createdAt ASC")
     suspend fun getStrokes(documentId: String): List<StrokeEntity>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
@@ -208,7 +208,7 @@ interface SmartNotesDao {
         DockSlotEntity::class,
         CrdtOutboxEntity::class,
     ],
-    version = 6,
+    version = 7,
     exportSchema = false,
 )
 abstract class SmartNotesDatabase : RoomDatabase() {
@@ -280,6 +280,15 @@ abstract class SmartNotesDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_6_7 = object : Migration(6, 7) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `vector_strokes` ADD COLUMN `isEraserMask` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `vector_strokes` ADD COLUMN `eraserSoftness` REAL NOT NULL DEFAULT 0.0")
+                db.execSQL("ALTER TABLE `vector_strokes` ADD COLUMN `orderIndex` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("UPDATE `vector_strokes` SET `orderIndex` = `createdAt` WHERE `orderIndex` = 0")
+            }
+        }
+
         fun getInstance(context: Context): SmartNotesDatabase =
             INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -287,7 +296,7 @@ abstract class SmartNotesDatabase : RoomDatabase() {
                     SmartNotesDatabase::class.java,
                     "smart_notes_offline.db",
                 )
-                    .addMigrations(MIGRATION_4_5, MIGRATION_5_6)
+                    .addMigrations(MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7)
                     .fallbackToDestructiveMigration()
                     .build()
                     .also { INSTANCE = it }
