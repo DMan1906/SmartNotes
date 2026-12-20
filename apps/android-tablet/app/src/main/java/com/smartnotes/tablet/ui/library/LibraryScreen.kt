@@ -194,12 +194,19 @@ fun LibraryScreen(
                         .size(32.dp)
                         .clip(RoundedCornerShape(8.dp)),
                 )
-                Text(
-                    text = "Smart Notes",
-                    color = ElectricViolet,
-                    fontSize = 20.sp,
-                    fontWeight = FontWeight.Bold,
-                )
+                Column {
+                    Text(
+                        text = "Smart Notes",
+                        color = ElectricViolet,
+                        fontSize = 20.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Text(
+                        text = "v${com.smartnotes.tablet.BuildConfig.VERSION_NAME}",
+                        color = Color(0xFF94A3B8),
+                        fontSize = 10.sp,
+                    )
+                }
             }
 
             Button(
