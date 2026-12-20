@@ -123,8 +123,8 @@ jobs:
           name: SmartNotes-v${{ steps.version.outputs.version_name }}-github-apk
           path: release-artifacts/*.apk
 
-      - name: Publish GitHub Release
-        if: steps.version.outputs.should_release == 'true'
+      - name: Publish GitHub Release (ONLY when permanent KEYSTORE_BASE64 secret is configured)
+        if: steps.version.outputs.should_release == 'true' && steps.signing.outputs.keystore_path != ''
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.version.outputs.tag }}

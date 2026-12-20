@@ -16,8 +16,8 @@ android {
         applicationId = "com.smartnotes.tablet"
         minSdk = 29 // Android 10+ (Xiaomi Pad 8 Pro runs HyperOS on Android 15+)
         targetSdk = 35
-        versionCode = (project.findProperty("versionCode") as String?)?.toIntOrNull() ?: 602
-        versionName = (project.findProperty("versionName") as String?) ?: "0.6.2"
+        versionCode = (project.findProperty("versionCode") as String?)?.toIntOrNull() ?: 603
+        versionName = (project.findProperty("versionName") as String?) ?: "0.6.3"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField("String", "GITHUB_REPO", "\"DMan1906/SmartNotes\"")
         ndk {
